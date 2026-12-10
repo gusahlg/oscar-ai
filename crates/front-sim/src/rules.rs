@@ -104,25 +104,16 @@ pub fn max_troops(
 
     let type_mult = match player.player_type {
         PlayerType::Human => 1.0,
-        PlayerType::Bot => match ruleset {
-            Ruleset::FrontWars => 0.5,
-            Ruleset::OpenFront => 1.0 / 3.0,
-        },
-        PlayerType::Nation => match ruleset {
-            Ruleset::FrontWars => match difficulty {
-                Difficulty::Easy => 0.5,
-                Difficulty::Medium => 1.0,
-                Difficulty::Hard => 1.5,
-                Difficulty::Impossible => 2.0,
-            },
-            Ruleset::OpenFront => match difficulty {
-                Difficulty::Easy => 0.5,
-                Difficulty::Medium => 0.75,
-                Difficulty::Hard => 1.0,
-                Difficulty::Impossible => 1.25,
-            },
+        PlayerType::Bot => 1.0 / 3.0,
+        // Match live `@openfront/engine` (both OpenFront & FRONTWARS_RULES=1 server!) 100% identically!
+        PlayerType::Nation => match difficulty {
+            Difficulty::Easy => 0.5,
+            Difficulty::Medium => 0.75,
+            Difficulty::Hard => 1.0,
+            Difficulty::Impossible => 1.25,
         },
     };
+    let _ = ruleset;
     base_max * type_mult * player.buffs.max_troops_mult
 }
 
@@ -141,25 +132,15 @@ pub fn troop_increase_rate(
     let mut to_add = (10.0 + player.troops.max(0.0).powf(0.73) / 4.0) * ratio;
     let type_mult = match player.player_type {
         PlayerType::Human => 1.0,
-        PlayerType::Bot => match ruleset {
-            Ruleset::FrontWars => 0.6,
-            Ruleset::OpenFront => 0.5,
-        },
-        PlayerType::Nation => match ruleset {
-            Ruleset::FrontWars => match difficulty {
-                Difficulty::Easy => 0.9,
-                Difficulty::Medium => 1.0,
-                Difficulty::Hard => 1.1,
-                Difficulty::Impossible => 1.2,
-            },
-            Ruleset::OpenFront => match difficulty {
-                Difficulty::Easy => 0.9,
-                Difficulty::Medium => 0.95,
-                Difficulty::Hard => 1.0,
-                Difficulty::Impossible => 1.05,
-            },
+        PlayerType::Bot => 0.5,
+        PlayerType::Nation => match difficulty {
+            Difficulty::Easy => 0.9,
+            Difficulty::Medium => 0.95,
+            Difficulty::Hard => 1.0,
+            Difficulty::Impossible => 1.05,
         },
     };
+    let _ = ruleset;
     to_add *= type_mult * player.buffs.troop_growth_mult;
     // Exact upstream FrontWars (DefaultConfig.ts:795) & OpenFrontIO (Config.ts:416) formula:
     // Math.min(player.troops() + toAdd, max) - player.troops()

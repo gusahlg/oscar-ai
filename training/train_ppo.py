@@ -234,6 +234,8 @@ def main() -> None:
     parser.add_argument("--rollout-steps", type=int, default=512)
     parser.add_argument("--updates", type=int, default=1000)
     parser.add_argument("--critic-warmup", type=int, default=8)
+    parser.add_argument("--lr-warmup", type=int, default=15, help="Linear LR warmup updates after critic warmup (essential for Transformer PPO!)")
+    parser.add_argument("--max-grad-norm", type=float, default=0.35)
     parser.add_argument("--ppo-epochs", type=int, default=3)
     parser.add_argument("--minibatch-size", type=int, default=2048)
     parser.add_argument("--lr", type=float, default=2.0e-4)
@@ -460,14 +462,17 @@ def main() -> None:
 
     for update in range(start_update, args.updates + 1):
         in_warmup = update <= args.critic_warmup
-        prog = max(0.0, (update - args.critic_warmup) / max(args.updates - args.critic_warmup, 1))
-        # Smooth cosine LR decay down to 12% of base LR for super-clean late convergence
+        active_upd = max(0, update - args.critic_warmup)
+        prog = active_upd / max(args.updates - args.critic_warmup, 1)
+        # Linear LR warmup for cold Transformer Adam moments (prevents Update-11 KL shock!), then smooth cosine decay!
+        warm_mult = min(1.0, (active_upd / max(args.lr_warmup, 1))) if args.lr_warmup > 0 else 1.0
+        warm_mult = 0.10 + 0.90 * warm_mult
         cos_mult = 0.5 * (1.0 + float(np.cos(np.pi * min(prog, 1.0))))
-        lr_now = args.lr * (0.12 + 0.88 * cos_mult)
-        ent_now = args.ent_coef * (0.25 + 0.75 * (1.0 - prog))
-        econ_ent_now = args.econ_ent_coef * (0.20 + 0.80 * (1.0 - prog))
-        kl_now = args.kl_coef * (0.15 + 0.85 * (1.0 - prog))
-        fixed_kl_now = args.fixed_kl_coef * (0.20 + 0.80 * (1.0 - prog))
+        lr_now = args.lr * warm_mult * (0.15 + 0.85 * cos_mult)
+        ent_now = args.ent_coef * (0.30 + 0.70 * (1.0 - prog))
+        econ_ent_now = args.econ_ent_coef * (0.25 + 0.75 * (1.0 - prog))
+        kl_now = args.kl_coef * (0.20 + 0.80 * (1.0 - prog))
+        fixed_kl_now = args.fixed_kl_coef * (0.25 + 0.75 * (1.0 - prog))
         for pg in optimizer.param_groups:
             pg["lr"] = lr_now
 
@@ -682,7 +687,7 @@ def main() -> None:
 
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                 optimizer.step()
 
                 pg_loss_acc += float(pg_loss.item())
