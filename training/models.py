@@ -159,8 +159,8 @@ class StartLocationNetV6(nn.Module):
         g_avg = f3_res.mean(dim=(2, 3)).unsqueeze(1).expand(bsz, k, 64)  # [B, K, 64]
 
         inp = torch.cat([c1, c2, c3, g_avg, locals_feat], dim=-1)  # [B, K, 224]
-        h = F.silu(self.ln1(self.fc1(inp)))
-        h = F.silu(self.ln2(self.fc2(h)))
+        h = F.dropout(F.silu(self.ln1(self.fc1(inp))), p=0.22, training=self.training)
+        h = F.dropout(F.silu(self.ln2(self.fc2(h))), p=0.15, training=self.training)
         logits = self.head(h).squeeze(-1)
         logits = logits.masked_fill(~valid, -1e9)
         return logits

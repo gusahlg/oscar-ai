@@ -118,7 +118,7 @@ def main() -> None:
         load_fwai(model, args.resume)
         print(f"  Resumed weights from {args.resume}")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=3e-3)
+    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1.5e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
 
     best_val_top1 = -1e9
@@ -134,7 +134,12 @@ def main() -> None:
             mg = tr_map[idx]
             cx = tr_cx[idx]
             cy = tr_cy[idx]
-            # Dihedral flip augmentation so the CNN learns map-invariant coastal/chokepoint geometry!
+            # Full D4 8x dihedral symmetry augmentation (rotations + flips) so StartNet generalizes across all map shapes!
+            rot_k = int(torch.randint(0, 4, (1,)).item())
+            if rot_k > 0:
+                mg = torch.rot90(mg, k=rot_k, dims=[-2, -1])
+                for _ in range(rot_k):
+                    cx, cy = cy, 31 - cx
             if torch.rand(1).item() < 0.5:
                 mg = torch.flip(mg, dims=[-1])
                 cx = 31 - cx

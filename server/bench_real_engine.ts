@@ -133,8 +133,11 @@ async function runOneGame(sc: Scenario, opts: ReturnType<typeof parseArgs>): Pro
   console.warn = (...a: any[]) => {
     const s = a.map(String).join(" ");
     const norm = s.replace(/\d{3,}/g, "#");
-    // Ignore benign warnings where an AI Nation fails to send an emoji TO OscarAI
-    if (s.includes("OscarAI") && !s.startsWith("cannot send emoji from")) {
+    // Ignore benign warnings where an AI Nation fails to send an emoji or trade ship TO OscarAI
+    const enemyActionToOscar =
+      s.startsWith("cannot send emoji from") ||
+      (s.includes("cannot send ship to") && !s.startsWith("Player:{name:OscarAI"));
+    if (s.includes("OscarAI") && !enemyActionToOscar) {
       oscarWarnings[norm] = (oscarWarnings[norm] ?? 0) + 1;
       if (opts.verbose && oscarWarnings[norm] <= 3) origWarn("  [OSCAR-WARN]", s);
     } else if (s.includes("cannot build") || s.includes("Failed to spawn warship")) {
