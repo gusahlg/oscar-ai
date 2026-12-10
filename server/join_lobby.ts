@@ -411,9 +411,11 @@ async function main() {
             myClientID = msg.myClientID ?? myClientID;
             const gsi = msg.gameStartInfo;
             wireCtx = createGameWireContext(gsi.players);
+            const defaultWinTenths = args.ruleset === "frontwars" ? 720 : 800;
+            const winTenths = gsi.config.winThresholdTenths ?? defaultWinTenths;
             console.log(
               `[FrontAI] GAME_START id=${gsi.gameID} map=${gsi.config.gameMap} (${gsi.config.gameMapSize}) ` +
-                `win=${(gsi.config.winThresholdTenths ?? 800) / 10}% players=${gsi.players.length} myClientID=${myClientID}`,
+                `win=${winTenths / 10}% players=${gsi.players.length} myClientID=${myClientID}`,
             );
 
             const { mapDir, variant, files } = loadMapFiles(
@@ -430,7 +432,7 @@ async function main() {
               type: "init",
               map_dir: mapDir,
               variant,
-              win_threshold_tenths: gsi.config.winThresholdTenths ?? 800,
+              win_threshold_tenths: winTenths,
               my_id: myClientID ?? "",
             });
             started = true;

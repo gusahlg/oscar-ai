@@ -1,5 +1,7 @@
 # Oscar-AI (`front-ai`)
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/gusahlg/oscar-ai/blob/main/notebooks/front_ai_colab.ipynb)
+
 A high-performance, pure-Rust headless simulator, reinforcement-learning training pipeline, and live private-lobby multiplayer AI for **OpenFrontIO** tuned to **FrontWars.io** mechanics.
 
 > **Licensed under `MIT OR Apache-2.0`** (see [`LICENSE-MIT`](LICENSE-MIT) and [`LICENSE-APACHE`](LICENSE-APACHE)).
@@ -74,35 +76,29 @@ cd vendor/OpenFrontIO && npm ci --ignore-scripts --engine-strict=false && cd ../
 cargo build --release -p front-live-client
 ```
 
-### 2. Start Your Self-Hosted Multiplayer Server
+### 2. One-Command Zero-Domain Hosting + In-Browser AI (Recommended!)
 
 ```bash
-./server/start_server.sh
+./server/play.sh
 ```
 
-This launches:
-- **Browser Game UI**: `http://localhost:9000`
-- **Master API**: `http://localhost:3000`
-- **Game Workers**: `ws://localhost:3001` (w0), `ws://localhost:3002` (w1)
+No domain, no router port-forwarding, no Cloudflare account, and zero installs for your friends! In ~10 seconds, `./server/play.sh`:
+1. Patches `vendor/OpenFrontIO` with an opt-in **FrontWars.io ruleset** (`72%` win threshold, separate Port/Factory cost pools, flat `35M` MIRV, fixed `70`-tile SAMs, `75`-tick SAM/Silo cooldown, `20`-tick Port build, `80`-tile trains) applied lockstep-safely to both server workers and every browser Web Worker.
+2. Starts the single-port HTTP+WebSocket gateway (`server/gateway.ts`, port `8080`) and opens an instant public HTTPS link (`https://<random>.trycloudflare.com`) via Cloudflare Quick Tunnel (also supports `./server/play.sh --tailscale`, `./server/play.sh --local`, and `./server/play.sh --openfront`).
+3. Adds a collapsible **🤖 Oscar-AI** corner pill directly in the browser:
+   - Open the printed link → click **Create Lobby** (the lobby code is **auto-detected** automatically!).
+   - Click **🤖 Oscar-AI → `+ Add Oscar-AI`** (or `+3 AIs`) to drop Oscar-AI straight into your lobby with 1 click.
+   - Click **📋 Copy Friend Link** and paste it in Discord — your friends click the link and drop straight into your lobby!
 
-To play with friends remotely, expose port `9000` (plus worker WebSockets) via **Tailscale**, **ZeroTier**, **Cloudflare Tunnel**, or LAN IP.
+### 3. Manual CLI Invite (Optional)
 
-### 3. Create a Private Lobby & Drop Oscar-AI In!
-
-1. Open `http://localhost:9000` in your browser and click **Create Private Lobby**.
-2. Set **Win Threshold** to **72%** (for FrontWars rules), pick any map, and invite your friends.
-3. Copy the **Invite Code** (e.g., `aQdDiDJcvH`) and run:
+If you prefer running `./server/start_server.sh` manually or inviting AIs from a separate terminal:
 
 ```bash
 ./server/join_ai.sh <INVITE_CODE> OscarAI
 ```
 
-Need multiple AIs in the same lobby? Run `./server/join_ai.sh <INVITE_CODE> OscarAI-2` in another terminal!  
-Connecting to a friend's LAN host? Pass extra flags directly:
-
-```bash
-./server/join_ai.sh <INVITE_CODE> OscarAI --host 192.168.1.42
-```
+Need multiple AIs in the same lobby? Run `./server/join_ai.sh <INVITE_CODE> OscarAI-2` in another terminal, or pass `--host <IP>` / `--ruleset openfront` as needed.
 
 ---
 

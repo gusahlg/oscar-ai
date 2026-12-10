@@ -16,15 +16,17 @@ if [[ ! -x "$RUST_BIN" ]]; then
   echo "Building front-live-client release binary..."
   (cd "$ROOT" && cargo build --release -p front-live-client)
 fi
-STRATEGY_WEIGHTS="$ROOT/weights/strategy_net_openfront.fwai"
-if [[ ! -f "$STRATEGY_WEIGHTS" ]]; then
+RULESET="${RULESET:-frontwars}"
+if [[ "$RULESET" == "openfront" && -f "$ROOT/weights/strategy_net_openfront.fwai" ]]; then
+  STRATEGY_WEIGHTS="$ROOT/weights/strategy_net_openfront.fwai"
+else
   STRATEGY_WEIGHTS="$ROOT/weights/strategy_net.fwai"
 fi
 cd "$ROOT/vendor/OpenFrontIO"
 exec npx tsx "$ROOT/server/join_lobby.ts" \
   --code "$CODE" \
   --name "$NAME" \
-  --ruleset openfront \
+  --ruleset "$RULESET" \
   --start-weights "$ROOT/weights/start_net.fwai" \
   --strategy-weights "$STRATEGY_WEIGHTS" \
   --rust-bin "$RUST_BIN" \

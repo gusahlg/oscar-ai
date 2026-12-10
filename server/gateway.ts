@@ -1,0 +1,563 @@
+/**
+ * Single-Port HTTP + WebSocket Gateway & In-Browser Oscar-AI Controller.
+ *
+ * Exposes the entire self-hosted FrontWars / OpenFrontIO multiplayer stack
+ * (Master :3000 + Workers :3001..:300N + Oscar-AI launcher API + floating browser UI)
+ * through ONE single port (default 8080), so Cloudflare Quick Tunnel or Tailscale Funnel
+ * can share ONE clickable HTTPS URL with zero domain setup and zero installs for friends!
+ */
+import { spawn, ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
+
+interface Args {
+  port: number;
+  masterPort: number;
+  baseWorkerPort: number;
+  numWorkers: number;
+  ruleset: "frontwars" | "openfront";
+  publicUrl: string;
+}
+
+function parseArgs(): Args {
+  const argv = process.argv.slice(2);
+  const get = (flag: string, def: string) => {
+    const i = argv.indexOf(flag);
+    return i >= 0 && i + 1 < argv.length ? argv[i + 1] : def;
+  };
+  const rs = get("--ruleset", "frontwars").toLowerCase() === "openfront" ? "openfront" : "frontwars";
+  return {
+    port: parseInt(get("--port", "8080"), 10),
+    masterPort: parseInt(get("--master-port", "3000"), 10),
+    baseWorkerPort: parseInt(get("--base-worker-port", "3001"), 10),
+    numWorkers: parseInt(get("--num-workers", "2"), 10),
+    ruleset: rs,
+    publicUrl: get("--public-url", ""),
+  };
+}
+
+interface ActiveAi {
+  id: number;
+  code: string;
+  name: string;
+  ruleset: string;
+  status: "joining" | "running" | "exited";
+  startedAt: number;
+  lastLine: string;
+  proc: ChildProcess;
+}
+
+const args = parseArgs();
+const activeAis = new Map<number, ActiveAi>();
+let nextAiId = 1;
+let lastLobbyCode = "";
+let lastLobbyPath = "";
+let createRoundRobin = 0;
+
+function simpleHash(str: string): number {
+  let hash = 0;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    hash = (hash << 5) - hash + ch;
+    hash |= 0;
+  }
+  return Math.abs(hash);
+}
+
+function lobbyWorkerPath(code: string): string {
+  const wIdx = simpleHash(code) % args.numWorkers;
+  return `/w${wIdx}/${code}`;
+}
+
+function pickStrategyWeights(ruleset: "frontwars" | "openfront"): string {
+  const fw = path.join(repoRoot, "weights/strategy_net.fwai");
+  const of = path.join(repoRoot, "weights/strategy_net_openfront.fwai");
+  if (ruleset === "openfront" && fs.existsSync(of)) return of;
+  if (fs.existsSync(fw)) return fw;
+  return of;
+}
+
+function spawnOscarAi(code: string, customName?: string): ActiveAi {
+  const cleanCode = code.trim().replace(/^.*\/w\d+\//, "").replace(/[?#].*$/, "");
+  if (!/^[A-Za-z0-9_-]{4,32}$/.test(cleanCode)) {
+    throw new Error(`Invalid lobby invite code: '${code}'`);
+  }
+  const id = nextAiId++;
+  const runningForCode = [...activeAis.values()].filter(
+    (a) => a.code === cleanCode && a.status !== "exited",
+  ).length;
+  const name =
+    customName && customName.trim().length > 0
+      ? customName.trim().slice(0, 20)
+      : runningForCode === 0
+        ? "OscarAI"
+        : `OscarAI_${runningForCode + 1}`;
+
+  const rustBin = path.join(repoRoot, "target/release/front-live-client");
+  const startWeights = path.join(repoRoot, "weights/start_net.fwai");
+  const strategyWeights = pickStrategyWeights(args.ruleset);
+  const joinScript = path.join(repoRoot, "server/join_lobby.ts");
+
+  const childEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    FRONTWARS_RULES: args.ruleset === "frontwars" ? "1" : "0",
+  };
+
+  const proc = spawn(
+    "npx",
+    [
+      "tsx",
+      joinScript,
+      "--code",
+      cleanCode,
+      "--name",
+      name,
+      "--host",
+      "127.0.0.1",
+      "--num-workers",
+      String(args.numWorkers),
+      "--base-port",
+      String(args.baseWorkerPort),
+      "--ruleset",
+      args.ruleset,
+      "--start-weights",
+      startWeights,
+      "--strategy-weights",
+      strategyWeights,
+      "--rust-bin",
+      rustBin,
+    ],
+    {
+      cwd: path.join(repoRoot, "vendor/OpenFrontIO"),
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  const entry: ActiveAi = {
+    id,
+    code: cleanCode,
+    name,
+    ruleset: args.ruleset,
+    status: "joining",
+    startedAt: Date.now(),
+    lastLine: "Connecting...",
+    proc,
+  };
+  activeAis.set(id, entry);
+
+  const onData = (buf: Buffer) => {
+    const lines = buf
+      .toString("utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (const line of lines) {
+      entry.lastLine = line.slice(0, 140);
+      if (line.includes("Prestart") || line.includes("Joined") || line.includes("Spawned") || line.includes("Start received")) {
+        entry.status = "running";
+      }
+      process.stdout.write(`[AI:${name}] ${line}\n`);
+    }
+  };
+  proc.stdout?.on("data", onData);
+  proc.stderr?.on("data", onData);
+  proc.on("exit", (exitCode) => {
+    entry.status = "exited";
+    entry.lastLine = `Exited (code ${exitCode ?? "signal"})`;
+    setTimeout(() => activeAis.delete(id), 30_000);
+  });
+  return entry;
+}
+
+function stopAllAis(id?: number): number {
+  let stopped = 0;
+  for (const [aid, entry] of activeAis.entries()) {
+    if (id !== undefined && aid !== id) continue;
+    if (entry.status !== "exited") {
+      entry.proc.kill("SIGTERM");
+      entry.status = "exited";
+      stopped++;
+    }
+  }
+  return stopped;
+}
+
+/** Sleek, non-intrusive floating in-browser Oscar-AI widget injected cleanly into the SPA shell. */
+function buildWidgetScript(ruleset: "frontwars" | "openfront"): string {
+  const fwFlag = ruleset === "frontwars" ? "window.__FRONTWARS_RULES__ = true;" : "";
+  const rulesLabel = ruleset === "frontwars" ? "FrontWars Rules (72%)" : "OpenFrontIO v35 Rules";
+  return `
+<script>
+${fwFlag}
+(function() {
+  if (window.__OSCAR_AI_WIDGET_LOADED__) return;
+  window.__OSCAR_AI_WIDGET_LOADED__ = true;
+
+  function detectCodeFromUrl() {
+    const m = window.location.pathname.match(/\\/w\\d+\\/([A-Za-z0-9_-]{4,32})/);
+    if (m) return m[1];
+    const hash = window.location.hash || "";
+    const hm = hash.match(/join=([A-Za-z0-9_-]{4,32})/);
+    if (hm) return hm[1];
+    return "";
+  }
+
+  function mount() {
+    if (!document.body) { setTimeout(mount, 150); return; }
+    const root = document.createElement("div");
+    root.id = "oscar-ai-widget";
+    root.style.cssText = "position:fixed;bottom:14px;right:14px;z-index:999999;font-family:system-ui,-apple-system,sans-serif;font-size:13px;color:#f1f5f9;";
+
+    const pill = document.createElement("button");
+    pill.textContent = "🤖 Oscar-AI";
+    pill.style.cssText = "background:linear-gradient(135deg,#0f172a,#1e293b);color:#38bdf8;border:1px solid #38bdf8;border-radius:999px;padding:7px 14px;font-weight:700;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.45);display:flex;align-items:center;gap:6px;";
+
+    const panel = document.createElement("div");
+    panel.style.cssText = "display:none;width:290px;background:rgba(15,23,42,0.95);backdrop-filter:blur(10px);border:1px solid rgba(56,189,248,0.45);border-radius:12px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,0.6);margin-bottom:8px;";
+    panel.innerHTML = \`
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <div>
+          <div style="font-weight:800;color:#38bdf8;font-size:14px;">🤖 Oscar-AI Lobby Control</div>
+          <div style="font-size:11px;color:#94a3b8;">${rulesLabel}</div>
+        </div>
+        <button id="oscar-close" style="background:none;border:none;color:#94a3b8;font-size:16px;cursor:pointer;padding:2px 6px;">✕</button>
+      </div>
+      <div style="margin-bottom:8px;">
+        <label style="font-size:11px;color:#cbd5e1;display:block;margin-bottom:3px;">Lobby Invite Code (auto-detected):</label>
+        <input id="oscar-code" placeholder="Create a lobby first..." style="width:100%;box-sizing:border-box;background:#020617;border:1px solid #334155;border-radius:6px;padding:6px 8px;color:#f8fafc;font-family:monospace;font-size:12px;" />
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:6px;">
+        <button id="oscar-add1" style="flex:1;background:#0284c7;color:#fff;border:none;border-radius:7px;padding:7px 8px;font-weight:700;cursor:pointer;">+ Add Oscar-AI</button>
+        <button id="oscar-add3" style="background:#0f766e;color:#fff;border:none;border-radius:7px;padding:7px 10px;font-weight:700;cursor:pointer;">+3 AIs</button>
+      </div>
+      <div style="display:flex;gap:6px;margin-bottom:8px;">
+        <button id="oscar-copy" style="flex:1;background:#334155;color:#f8fafc;border:none;border-radius:7px;padding:6px 8px;font-weight:600;cursor:pointer;font-size:12px;">📋 Copy Friend Link</button>
+        <button id="oscar-stop" style="background:#7f1d1d;color:#fecaca;border:none;border-radius:7px;padding:6px 10px;font-weight:600;cursor:pointer;font-size:12px;">Stop</button>
+      </div>
+      <div id="oscar-status" style="font-size:11px;color:#94a3b8;max-height:90px;overflow:auto;line-height:1.4;"></div>
+    \`;
+
+    root.appendChild(panel);
+    root.appendChild(pill);
+    document.body.appendChild(root);
+
+    const codeInput = panel.querySelector("#oscar-code");
+    const statusEl = panel.querySelector("#oscar-status");
+    let open = false;
+    let latestLobbyPath = "";
+
+    function setOpen(v) {
+      open = v;
+      panel.style.display = open ? "block" : "none";
+      if (open) refreshStatus();
+    }
+    pill.onclick = () => setOpen(!open);
+    panel.querySelector("#oscar-close").onclick = () => setOpen(false);
+
+    async function refreshStatus() {
+      try {
+        const urlCode = detectCodeFromUrl();
+        const r = await fetch("/oscar-ai/status");
+        const data = await r.json();
+        const detected = urlCode || data.lastLobbyCode || "";
+        latestLobbyPath = data.lastLobbyPath || (urlCode ? window.location.pathname : "");
+        if (detected && !codeInput.matches(":focus")) {
+          codeInput.value = detected;
+        }
+        const live = (data.activeAIs || []).filter(a => a.status !== "exited");
+        pill.textContent = live.length > 0 ? \`🤖 Oscar-AI (\${live.length})\` : "🤖 Oscar-AI";
+        if (live.length === 0) {
+          statusEl.textContent = detected ? \`Ready to join lobby \${detected}\` : "Click 'Create Lobby' in the game first.";
+        } else {
+          statusEl.innerHTML = live.map(a => \`<div>• <b>\${a.name}</b> [\${a.code}] — \${a.status}</div>\`).join("");
+        }
+      } catch (e) {}
+    }
+
+    async function addAis(count) {
+      const code = (codeInput.value || detectCodeFromUrl()).trim();
+      if (!code) {
+        statusEl.textContent = "Create a private lobby first (or paste an invite code above).";
+        return;
+      }
+      statusEl.textContent = \`Joining \${count} Oscar-AI bot(s) to \${code}...\`;
+      try {
+        const r = await fetch("/oscar-ai/join", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, count }),
+        });
+        const d = await r.json();
+        if (!r.ok) statusEl.textContent = "Error: " + (d.error || r.status);
+        else refreshStatus();
+      } catch (e) {
+        statusEl.textContent = "Request failed: " + e;
+      }
+    }
+
+    panel.querySelector("#oscar-add1").onclick = () => addAis(1);
+    panel.querySelector("#oscar-add3").onclick = () => addAis(3);
+    panel.querySelector("#oscar-stop").onclick = async () => {
+      await fetch("/oscar-ai/stop", { method: "POST" });
+      refreshStatus();
+    };
+    panel.querySelector("#oscar-copy").onclick = async () => {
+      const code = (codeInput.value || detectCodeFromUrl()).trim();
+      let link = window.location.href;
+      if (code) {
+        if (window.location.pathname.includes(code)) {
+          link = window.location.href;
+        } else if (latestLobbyPath && latestLobbyPath.includes(code)) {
+          link = \`\${window.location.origin}\${latestLobbyPath}?lobby\`;
+        } else {
+          link = \`\${window.location.origin}/w0/\${code}?lobby\`;
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(link);
+        statusEl.textContent = "Copied friend link: " + link;
+      } catch {
+        statusEl.textContent = "Share link: " + link;
+      }
+    };
+
+    setInterval(refreshStatus, 2500);
+    refreshStatus();
+  }
+  mount();
+})();
+</script>`;
+}
+
+function resolveUpstream(urlPath: string, acceptHeader: string, isUpgrade: boolean): { port: number; path: string; isCreateGame: boolean } {
+  const [pathname, query] = urlPath.split("?");
+  const qs = query ? `?${query}` : "";
+
+  if (pathname === "/api/create_game" || pathname === "/api/adminbot/create_game") {
+    const workerIdx = createRoundRobin++ % args.numWorkers;
+    return { port: args.baseWorkerPort + workerIdx, path: urlPath, isCreateGame: true };
+  }
+
+  const wm = pathname.match(/^\/w(\d+)(\/.*)?$/);
+  if (wm) {
+    const workerIdx = parseInt(wm[1], 10);
+    const subPath = wm[2] || "/";
+    const port = args.baseWorkerPort + (workerIdx % args.numWorkers);
+    // Browser HTML page navigation to /w0/<gameID>?lobby must hit Master's SPA index.html!
+    const wantsHtml = !isUpgrade && acceptHeader.includes("text/html") && !subPath.startsWith("/api") && !subPath.startsWith("/assets") && !subPath.startsWith("/maps");
+    if (wantsHtml) {
+      return { port: args.masterPort, path: urlPath, isCreateGame: false };
+    }
+    return { port, path: `${subPath}${qs}`, isCreateGame: false };
+  }
+
+  return { port: args.masterPort, path: urlPath, isCreateGame: false };
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      try {
+        const txt = Buffer.concat(chunks).toString("utf8").trim();
+        resolve(txt ? JSON.parse(txt) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const reqUrl = req.url || "/";
+  const pathname = reqUrl.split("?")[0];
+
+  // Built-in Oscar-AI Control Endpoints
+  if (pathname === "/oscar-ai/status" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    res.end(
+      JSON.stringify({
+        ruleset: args.ruleset,
+        lastLobbyCode,
+        lastLobbyPath,
+        publicUrl: args.publicUrl,
+        activeAIs: [...activeAis.values()].map(({ proc: _p, ...rest }) => rest),
+      }),
+    );
+    return;
+  }
+  if (pathname === "/oscar-ai/join" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const code = String(body.code || lastLobbyCode || "").trim();
+      const count = Math.max(1, Math.min(8, Number(body.count ?? 1)));
+      const name = typeof body.name === "string" ? body.name : undefined;
+      const spawned = [];
+      for (let i = 0; i < count; i++) {
+        const botName = name && count === 1 ? name : name ? `${name}_${i + 1}` : undefined;
+        const entry = spawnOscarAi(code, botName);
+        spawned.push({ id: entry.id, name: entry.name, code: entry.code, status: entry.status });
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, spawned }));
+    } catch (err) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: String(err instanceof Error ? err.message : err) }));
+    }
+    return;
+  }
+  if (pathname === "/oscar-ai/stop" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      const id = typeof body.id === "number" ? body.id : undefined;
+      const stopped = stopAllAis(id);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, stopped }));
+    } catch {
+      const stopped = stopAllAis();
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, stopped }));
+    }
+    return;
+  }
+
+  // Reverse proxy HTTP to Master or Worker
+  const target = resolveUpstream(reqUrl, String(req.headers.accept || ""), false);
+  const proxyHeaders: http.OutgoingHttpHeaders = {
+    ...req.headers,
+    host: `127.0.0.1:${target.port}`,
+  };
+  // Disable upstream compression for HTML, create_game, or Worker.worker JS (for lockstep rules flag injection!)
+  const accept = String(req.headers.accept || "");
+  const isWorkerJs = args.ruleset === "frontwars" && /\/Worker\.worker-[^/]+\.js$/.test(pathname);
+  if (accept.includes("text/html") || target.isCreateGame || isWorkerJs) {
+    delete proxyHeaders["accept-encoding"];
+  }
+
+  const proxyReq = http.request(
+    {
+      hostname: "127.0.0.1",
+      port: target.port,
+      path: target.path,
+      method: req.method,
+      headers: proxyHeaders,
+    },
+    (proxyRes) => {
+      const ct = String(proxyRes.headers["content-type"] || "");
+      const shouldBufferHtml = ct.includes("text/html") && (proxyRes.statusCode ?? 200) === 200;
+      const shouldSniffCreate = target.isCreateGame && (proxyRes.statusCode ?? 200) < 300;
+      const shouldPatchWorkerJs = isWorkerJs && (proxyRes.statusCode ?? 200) === 200;
+
+      if (shouldBufferHtml || shouldSniffCreate || shouldPatchWorkerJs) {
+        const chunks: Buffer[] = [];
+        proxyRes.on("data", (c) => chunks.push(c));
+        proxyRes.on("end", () => {
+          let body = Buffer.concat(chunks).toString("utf8");
+          if (shouldSniffCreate) {
+            try {
+              const j = JSON.parse(body);
+              if (j && typeof j.gameID === "string") {
+                lastLobbyCode = j.gameID;
+                lastLobbyPath =
+                  typeof j.workerIndex === "number"
+                    ? `/w${j.workerIndex}/${j.gameID}`
+                    : lobbyWorkerPath(j.gameID);
+                console.log(`[gateway] Detected new private lobby: ${lastLobbyCode} (${lastLobbyPath})`);
+              }
+            } catch {}
+          }
+          if (shouldPatchWorkerJs) {
+            body = `globalThis.__FRONTWARS_RULES__=true;\n${body}`;
+          }
+          if (shouldBufferHtml) {
+            const widget = buildWidgetScript(args.ruleset);
+            const fwHead =
+              args.ruleset === "frontwars"
+                ? `<script>globalThis.__FRONTWARS_RULES__=true;</script>`
+                : "";
+            if (fwHead && body.includes("<head>")) {
+              body = body.replace("<head>", `<head>${fwHead}`);
+            }
+            if (body.includes("</body>")) {
+              body = body.replace("</body>", `${widget}</body>`);
+            } else {
+              body += widget;
+            }
+          }
+          const outHeaders = { ...proxyRes.headers };
+          delete outHeaders["content-length"];
+          delete outHeaders["content-encoding"];
+          if (shouldPatchWorkerJs || shouldBufferHtml) {
+            outHeaders["cache-control"] = "no-store";
+          }
+          const buf = Buffer.from(body, "utf8");
+          outHeaders["content-length"] = String(buf.length);
+          res.writeHead(proxyRes.statusCode ?? 200, outHeaders);
+          res.end(buf);
+        });
+      } else {
+        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+        proxyRes.pipe(res);
+      }
+    },
+  );
+
+  proxyReq.on("error", (err) => {
+    if (!res.headersSent) {
+      res.writeHead(502, { "Content-Type": "text/plain" });
+    }
+    res.end(`Gateway upstream error (${target.port}): ${err.message}`);
+  });
+  req.pipe(proxyReq);
+});
+
+// Raw TCP WebSocket Upgrade Tunnel (zero latency, handles binary zbin frames 100% natively!)
+server.on("upgrade", (req, socket, head) => {
+  const reqUrl = req.url || "/";
+  const target = resolveUpstream(reqUrl, "", true);
+  const upstream = net.connect(target.port, "127.0.0.1", () => {
+    const hdrLines = [`${req.method} ${target.path} HTTP/1.1`];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      const k = req.rawHeaders[i];
+      const v = req.rawHeaders[i + 1];
+      if (k.toLowerCase() === "host") {
+        hdrLines.push(`Host: 127.0.0.1:${target.port}`);
+      } else {
+        hdrLines.push(`${k}: ${v}`);
+      }
+    }
+    hdrLines.push("", "");
+    upstream.write(hdrLines.join("\r\n"));
+    if (head && head.length > 0) {
+      upstream.write(head);
+    }
+    upstream.pipe(socket);
+    socket.pipe(upstream);
+  });
+  upstream.on("error", () => socket.destroy());
+  socket.on("error", () => upstream.destroy());
+});
+
+process.on("SIGINT", () => {
+  stopAllAis();
+  process.exit(0);
+});
+process.on("SIGTERM", () => {
+  stopAllAis();
+  process.exit(0);
+});
+
+server.listen(args.port, "0.0.0.0", () => {
+  console.log(
+    `[gateway] Listening on http://0.0.0.0:${args.port} (ruleset=${args.ruleset}, master=:${args.masterPort}, workers=:${args.baseWorkerPort}..:${args.baseWorkerPort + args.numWorkers - 1})`,
+  );
+});
