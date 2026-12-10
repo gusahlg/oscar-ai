@@ -18,6 +18,9 @@ pub struct GameSim {
     pub start_tick: Tick,
     pub done: bool,
     pub winner: Option<PlayerId>,
+    /// True ONLY when `winner` crossed the real ruleset land threshold (72% FrontWars / 80% OpenFront)
+    /// or eliminated every single opponent on the map (not a timeout #1 or sole-non-bot shortcut).
+    pub won_by_threshold: bool,
 
     /// Per-tile mutable state: bits 0..11 owner PlayerId (0 = Terra Nullius), bit 13 fallout
     pub tile_state: Vec<u16>,
@@ -59,6 +62,7 @@ impl GameSim {
             start_tick: 0,
             done: false,
             winner: None,
+            won_by_threshold: false,
             tile_state: vec![0u16; len],
             num_fallout_tiles: 0,
             players: vec![tn],
@@ -2807,17 +2811,19 @@ impl GameSim {
         let thresh = self.config.win_threshold_tenths as u64;
 
         let mut best: Option<(u32, PlayerId)> = None;
+        let mut alive_total = 0usize;
         let mut alive_non_bots = 0usize;
-        let mut last_alive_non_bot = None;
+        let mut last_alive = None;
 
         for p in self.players.iter().skip(1) {
             if !p.alive {
                 continue;
             }
+            alive_total += 1;
             if p.player_type != PlayerType::Bot {
                 alive_non_bots += 1;
-                last_alive_non_bot = Some(p.id);
             }
+            last_alive = Some(p.id);
             if best.map_or(true, |(bt, _)| p.num_tiles_owned > bt) {
                 best = Some((p.num_tiles_owned, p.id));
             }
@@ -2825,15 +2831,17 @@ impl GameSim {
 
         if let Some((top_tiles, top_id)) = best {
             if (top_tiles as u64) * 1000 > non_fallout * thresh {
+                self.won_by_threshold = true;
                 self.finish_game(Some(top_id));
                 return;
             }
         }
 
-        // End early if only 1 non-bot player remains alive and has > 50% of land (decisive victory)
-        if alive_non_bots == 1 {
-            if let Some(pid) = last_alive_non_bot {
-                if (self.players[pid as usize].num_tiles_owned as u64) * 1000 > non_fallout * 550 {
+        // Only finish early before land threshold when literally every opponent (including Bots) is eliminated!
+        if alive_total == 1 {
+            if let Some(pid) = last_alive {
+                if (self.players[pid as usize].num_tiles_owned as u64) * 1000 > non_fallout * 500 {
+                    self.won_by_threshold = true;
                     self.finish_game(Some(pid));
                     return;
                 }

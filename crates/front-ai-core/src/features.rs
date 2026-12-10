@@ -1,11 +1,62 @@
 use front_sim::{rules, GameSim, PlayerId, PlayerType, Ruleset, TerrainType, UnitType};
 use std::collections::HashSet;
 
-pub const GLOBAL_DIM: usize = 72;
+pub const GLOBAL_DIM: usize = 80;
 pub const MAX_ENTITIES: usize = 16;
-pub const ENTITY_DIM: usize = 32;
-pub const MAP_CH: usize = 8;
+pub const ENTITY_DIM: usize = 38;
+pub const MAP_CH: usize = 10;
 pub const MAP_GRID: usize = 16;
+pub const V5_GLOBAL_DIM: usize = 72;
+pub const V5_ENTITY_DIM: usize = 32;
+pub const V5_MAP_CH: usize = 8;
+
+/// Map military action index (`0..52`) to coarse action kind (`0..7`) for Action-Conditioned Ratio Head:
+/// 0=Hold, 1=ExpandTN, 2=LandAttack, 3=Encircle, 4=Boat, 5=Cancel, 6=Counter
+#[inline]
+pub fn mil_action_kind(mil_action: usize) -> usize {
+    match mil_action {
+        0 => 0,
+        1 => 1,
+        2..=17 => 2,
+        18..=33 => 3,
+        34..=49 => 4,
+        50 => 5,
+        _ => 6,
+    }
+}
+
+/// Entity slot (`Some(0..16)`) targeted by a military action, or `None` for global actions.
+#[inline]
+pub fn mil_action_entity_slot(mil_action: usize) -> Option<usize> {
+    if (2..2 + MAX_ENTITIES * 3).contains(&mil_action) {
+        Some((mil_action - 2) % MAX_ENTITIES)
+    } else {
+        None
+    }
+}
+
+/// Exact conditional ratio legality given selected military action and current troops.
+/// Ensures Boat attacks only select ratios producing >= 300 troops (or fallback to largest bucket).
+#[inline]
+pub fn ratio_mask_for_mil(mil_action: usize, troops: f64, tn_needs_boat: bool) -> [bool; NUM_RATIO_ACTIONS] {
+    let is_boat = (34..=49).contains(&mil_action) || (mil_action == 1 && tn_needs_boat);
+    let min_send = if is_boat { 300.0 } else { 100.0 };
+    if mil_action == 0 || mil_action == 50 {
+        return [true; NUM_RATIO_ACTIONS];
+    }
+    let mut mask = [false; NUM_RATIO_ACTIONS];
+    let mut any = false;
+    for i in 0..NUM_RATIO_ACTIONS {
+        if troops * RATIO_BUCKETS[i] >= min_send {
+            mask[i] = true;
+            any = true;
+        }
+    }
+    if !any {
+        mask[NUM_RATIO_ACTIONS - 1] = true;
+    }
+    mask
+}
 
 // Action head cardinalities
 pub const NUM_MIL_ACTIONS: usize = 2 + MAX_ENTITIES * 3 + 2; // 52
@@ -180,6 +231,9 @@ pub struct StrategyObs {
     pub ratio_mask: [bool; NUM_RATIO_ACTIONS],
     pub econ_mask: [bool; NUM_ECON_ACTIONS],
     pub special_mask: [bool; NUM_SPECIAL_ACTIONS],
+    /// Current troop count & TN-boat flag for exact conditional ratio legality `ratio_mask_for_mil`
+    pub troops: f64,
+    pub tn_needs_boat: bool,
 }
 
 /// Stateless compatibility wrapper (uses default empty runtime state).
@@ -488,20 +542,57 @@ pub fn extract_strategy_obs_with_state(
     g[70] = ((state.recent_gold_per_tick.max(0.0) + 1.0).ln() / 12.0).clamp(0.0, 2.0);
     g[71] = ((ready_sam_shots as f32) / 5.0).min(3.0);
 
-    // =========================================================================
-    // Select Top-16 Entities with GUARANTEED quotas for incoming attackers,
-    // NON-ALLIED bordering targets (so allies/requests never starve attack slots!),
-    // global leaders, and active allies/requests!
-    // =========================================================================
+    // New v6 high-signal features (g[72..80]): Difficulty, Compact/Normal scale, Absolute Pos,
+    // Reserve age/readiness, Own Warships, and Incoming Boat Threat!
     let (my_cx, my_cy) = p.centroid();
+    let incoming_boat_troops: f64 = sim
+        .boats
+        .iter()
+        .filter(|b| b.alive && b.owner != pid && sim.owner(b.dst_tile) == pid)
+        .map(|b| b.troops as f64)
+        .sum();
+    g[72] = match sim.config.difficulty {
+        front_sim::Difficulty::Easy => 0.0,
+        front_sim::Difficulty::Medium => 0.33,
+        front_sim::Difficulty::Hard => 0.67,
+        front_sim::Difficulty::Impossible => 1.0,
+    };
+    g[73] = if sim.map.is_compact_scale { 1.0 } else { 0.0 };
+    g[74] = (my_cx / (sim.map.width.max(1) as f64)).clamp(0.0, 1.0) as f32;
+    g[75] = (my_cy / (sim.map.height.max(1) as f64)).clamp(0.0, 1.0) as f32;
+    g[76] = ((state.reserve_decisions_held as f32) / 120.0).min(1.5);
+    g[77] = if active_target_cost > 0 && p.gold >= active_target_cost {
+        1.0
+    } else {
+        0.0
+    };
+    g[78] = (p.owned_count(UnitType::Warship) as f32 / 4.0).min(2.0);
+    g[79] = ((incoming_boat_troops / troops.max(100.0)) / 3.0).min(1.5) as f32;
+
+    // =========================================================================
+    // Select Top-16 Entities with GUARANTEED quotas:
+    //  - Up to 2 top global non-bot leaders (NEVER starved on 50-player maps!)
+    //  - Up to 3 top active attackers (+ overflow attackers prioritized in fill!)
+    //  - Up to 7 hostile bordering targets (4 strongest threats + 3 weakest crushable!)
+    //  - Up to 2 active allies / incoming requests
+    //  - Fill remaining slots cleanly from overflow attackers -> borders -> allies -> rivals!
+    // =========================================================================
     let map_diag = ((sim.map.width as f64).powi(2) + (sim.map.height as f64).powi(2))
         .sqrt()
         .max(1.0);
 
+    let mut q_leaders: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_attackers: Vec<(f64, PlayerId)> = Vec::new();
-    let mut q_hostile_border: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_hostile_strong: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_hostile_edible: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_allies_reqs: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_others: Vec<(f64, PlayerId)> = Vec::new();
+
+    for &(lid, ltiles) in alive_non_bots.iter().take(4) {
+        if lid != pid {
+            q_leaders.push((ltiles as f64, lid));
+        }
+    }
 
     for q in sim.players.iter().skip(1) {
         if !q.alive || q.id == pid {
@@ -518,16 +609,22 @@ pub fn extract_strategy_obs_with_state(
         }
         if let Some(&sb) = nbrs.get(&q.id) {
             if !is_allied {
-                // Balance big shared border / threat AND juicy weak edible targets!
-                let edible_bonus = if q.troops < troops * 0.75 { 140.0 } else { 0.0 };
-                let sc = 400.0
+                let sc_strong = 400.0
                     + (sb as f64).ln_1p() * 18.0
-                    + edible_bonus
-                    + q_share * 220.0
-                    + if q.player_type == PlayerType::Human { 90.0 } else if q.player_type == PlayerType::Nation { 40.0 } else { 20.0 }
+                    + q_share * 240.0
+                    + if q.player_type == PlayerType::Human { 95.0 } else if q.player_type == PlayerType::Nation { 45.0 } else { 15.0 }
                     + if q.is_traitor(sim.tick) { 120.0 } else { 0.0 }
                     + if q.id == rank1_id { 150.0 } else { 0.0 };
-                q_hostile_border.push((sc, q.id));
+                q_hostile_strong.push((sc_strong, q.id));
+                if q.troops < troops * 0.85 {
+                    let ease = (troops / q.troops.max(500.0)).ln().clamp(0.0, 4.0);
+                    let sc_eat = 300.0
+                        + ease * 80.0
+                        + q_share * 260.0
+                        + (sb as f64).ln_1p() * 15.0
+                        + if q.is_traitor(sim.tick) { 100.0 } else { 0.0 };
+                    q_hostile_edible.push((sc_eat, q.id));
+                }
                 continue;
             }
         }
@@ -542,13 +639,14 @@ pub fn extract_strategy_obs_with_state(
         let sc = q_share * 350.0
             + if q.id == rank1_id { 250.0 } else { 0.0 }
             + if q.player_type == PlayerType::Human { 60.0 } else { 0.0 }
-            + if reachable_shore_owners.contains(&q.id) { 35.0 } else { 0.0 }
+            + if reachable_shore_owners.contains(&q.id) { 45.0 } else { 0.0 }
             - dist * 50.0;
         q_others.push((sc, q.id));
     }
 
     q_attackers.sort_by(|a, b| b.0.total_cmp(&a.0));
-    q_hostile_border.sort_by(|a, b| b.0.total_cmp(&a.0));
+    q_hostile_strong.sort_by(|a, b| b.0.total_cmp(&a.0));
+    q_hostile_edible.sort_by(|a, b| b.0.total_cmp(&a.0));
     q_allies_reqs.sort_by(|a, b| b.0.total_cmp(&a.0));
     q_others.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -565,13 +663,16 @@ pub fn extract_strategy_obs_with_state(
             }
         }
     };
-    // Priority quotas: 1) Active attackers, 2) Up to 8 non-allied bordering targets,
-    // 3) Up to 4 allies/requests, 4) Top global rivals (rank1+), 5) Fill any leftovers!
-    push_unique(&q_attackers, 4);
-    push_unique(&q_hostile_border, 8);
-    push_unique(&q_allies_reqs, 4);
-    push_unique(&q_others, 4);
-    push_unique(&q_hostile_border, MAX_ENTITIES);
+    // Guaranteed priority quotas (sum <= 14, leaving room for overflow & naval targets!):
+    push_unique(&q_leaders, 2);
+    push_unique(&q_attackers, 3);
+    push_unique(&q_hostile_strong, 4);
+    push_unique(&q_hostile_edible, 3);
+    push_unique(&q_allies_reqs, 2);
+    // Overflow fill: remaining attackers FIRST, then borders, allies, and global/coastal rivals!
+    push_unique(&q_attackers, MAX_ENTITIES);
+    push_unique(&q_hostile_strong, MAX_ENTITIES);
+    push_unique(&q_hostile_edible, MAX_ENTITIES);
     push_unique(&q_allies_reqs, MAX_ENTITIES);
     push_unique(&q_others, MAX_ENTITIES);
 
@@ -672,12 +773,37 @@ pub fn extract_strategy_obs_with_state(
         e[27] = if eid == rank1_id { 1.0 } else { 0.0 };
         e[28] = ((qx - my_cx) / (sim.map.width.max(1) as f64)) as f32;
         e[29] = ((qy - my_cy) / (sim.map.height.max(1) as f64)) as f32;
+        let q_max_t = sim.max_troops(eid).max(1.0);
+        let q_regen = q.live_troop_regen.unwrap_or_else(|| {
+            rules::troop_increase_rate(sim.config.ruleset, sim.config.difficulty, q, q_max_t)
+        });
+        let q_boats_at_me: f64 = sim
+            .boats
+            .iter()
+            .filter(|b| b.alive && b.owner == eid && sim.owner(b.dst_tile) == pid)
+            .map(|b| b.troops as f64)
+            .sum();
+        let q_has_ready_silo = sim
+            .structures
+            .iter()
+            .any(|s| s.is_ready() && s.owner == eid && s.unit_type == UnitType::MissileSilo);
+        let q_nuke_ready = !sim.is_allied(pid, eid)
+            && q_has_ready_silo
+            && q.gold >= sim.unit_cost(eid, UnitType::AtomBomb);
+
         e[30] = sam_cd_frac;
         e[31] = if my_nuke_targeting { 1.0 } else { 0.0 };
+        // New v6 entity features (e[32..38]): absolute coords for cross-attention, regen balance, naval, nuke threat!
+        e[32] = (qx / (sim.map.width.max(1) as f64)).clamp(0.0, 1.0) as f32;
+        e[33] = (qy / (sim.map.height.max(1) as f64)).clamp(0.0, 1.0) as f32;
+        e[34] = (q_regen.max(0.0) / (regen.max(0.0) + q_regen.max(0.0) + 1.0)) as f32;
+        e[35] = (q.owned_count(UnitType::Warship) as f32 / 4.0).min(2.0);
+        e[36] = (q_boats_at_me / troops.max(100.0)).min(3.0) as f32;
+        e[37] = if q_nuke_ready { 1.0 } else { 0.0 };
     }
 
     // =========================================================================
-    // 8 x 16 x 16 Spatial Map Summary (fast strided aggregation)
+    // 10 x 16 x 16 Spatial Map Summary (channels 0..8 identical to v5; 8=allies, 9=enemy SAM/Silo!)
     // =========================================================================
     let mg = MAP_GRID;
     let mgg = mg * mg;
@@ -691,7 +817,7 @@ pub fn extract_strategy_obs_with_state(
     for y in (0..h).step_by(sy) {
         let cy = ((y * mg) / h).min(mg - 1);
         for x in (0..w).step_by(sx) {
-            let cx = ((x * mg) / w).min(mg - 1);
+            let cx = ((x as usize * mg) / w).min(mg - 1);
             let ci = cy * mg + cx;
             cell_cnt[ci] += 1.0;
             let tr = sim.map.tile_ref(x as u32, y as u32);
@@ -707,6 +833,9 @@ pub fn extract_strategy_obs_with_state(
                 map_grid[3 * mgg + ci] += 1.0;
             } else {
                 map_grid[1 * mgg + ci] += 1.0;
+                if sim.is_allied(pid, ow) {
+                    map_grid[8 * mgg + ci] += 1.0;
+                }
             }
             if sim.map.terrain_type(tr) == TerrainType::Mountain {
                 map_grid[4 * mgg + ci] += 1.0;
@@ -718,6 +847,7 @@ pub fn extract_strategy_obs_with_state(
         for ch in 0..5 {
             map_grid[ch * mgg + ci] /= c;
         }
+        map_grid[8 * mgg + ci] /= c;
     }
     for s in &sim.structures {
         if !s.alive {
@@ -729,6 +859,12 @@ pub fn extract_strategy_obs_with_state(
         let ci = cy * mg + cx;
         let ch = if s.owner == pid { 5 } else { 6 };
         map_grid[ch * mgg + ci] = (map_grid[ch * mgg + ci] + 0.25).min(2.0);
+        if s.owner != pid
+            && !sim.is_allied(pid, s.owner)
+            && matches!(s.unit_type, UnitType::SAMLauncher | UnitType::MissileSilo)
+        {
+            map_grid[9 * mgg + ci] = (map_grid[9 * mgg + ci] + 0.4).min(2.0);
+        }
     }
     let bstep = (p.border_tiles.len() / 128).max(1);
     for &bt in p.border_tiles.iter().step_by(bstep) {
@@ -757,12 +893,20 @@ pub fn extract_strategy_obs_with_state(
     let mut mil_mask = [false; NUM_MIL_ACTIONS];
     mil_mask[0] = true; // Hold is always legal
     let has_troops = troops >= 200.0;
-    let has_tn_shore_boat = has_troops
+    let can_afford_boat_troops = troops * RATIO_BUCKETS[NUM_RATIO_ACTIONS - 1] >= 300.0;
+    let has_tn_shore_boat = can_afford_boat_troops
         && !nbrs.contains_key(&0)
+        && active_boats < rules::MAX_BOATS
         && reachable_shore_owners.contains(&0);
-    if has_troops && (nbrs.contains_key(&0) || has_tn_shore_boat) {
+    if (has_troops && nbrs.contains_key(&0)) || has_tn_shore_boat {
         mil_mask[1] = true; // Expand Terra Nullius (land OR exact amphibious island-hop!)
     }
+    let my_boat_targets: HashSet<PlayerId> = sim
+        .boats
+        .iter()
+        .filter(|b| b.alive && b.owner == pid)
+        .map(|b| sim.owner(b.dst_tile))
+        .collect();
     let in_spawn_imm = sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS;
     for slot in 0..MAX_ENTITIES {
         if !entity_valid[slot] {
@@ -776,11 +920,21 @@ pub fn extract_strategy_obs_with_state(
             .unwrap_or(in_spawn_imm && q.player_type != PlayerType::Bot);
         // NEVER permit direct attacks on allies — must emit BreakAlliance first (exact OpenFrontIO parity!)
         let can_hit = has_troops && !target_immune && !allied;
-        if can_hit && nbrs.contains_key(&eid) {
+        let shares_land = nbrs.contains_key(&eid);
+        if can_hit && shares_land {
             mil_mask[2 + slot] = true; // Land Attack
             mil_mask[2 + MAX_ENTITIES + slot] = true; // Encircle / Flank Attack
         }
-        if can_hit && entities[slot][24] > 0.5 && active_boats < rules::MAX_BOATS {
+        // Prevent 3-boats-in-12-ticks coastal suicide spam against small land neighbors while keeping
+        // full island-hopping, cross-strait invasions, and large-rival coastal flanking!
+        let boat_tactically_valid = !my_boat_targets.contains(&eid)
+            && (!shares_land || q.num_tiles_owned * 2 >= p.num_tiles_owned);
+        if can_hit
+            && can_afford_boat_troops
+            && entities[slot][24] > 0.5
+            && active_boats < rules::MAX_BOATS
+            && boat_tactically_valid
+        {
             mil_mask[2 + MAX_ENTITIES * 2 + slot] = true; // Amphibious Boat Attack
         }
     }
@@ -1021,5 +1175,7 @@ pub fn extract_strategy_obs_with_state(
         ratio_mask,
         econ_mask,
         special_mask,
+        troops,
+        tn_needs_boat: has_tn_shore_boat,
     }
 }

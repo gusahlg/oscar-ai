@@ -1,4 +1,4 @@
-"""Verify PyTorch <-> Pure-Rust numerical equivalence (< 1e-4), actor-only greedy parity, and VecFrontEnv/ReserveGoal sanity."""
+"""Verify PyTorch <-> Pure-Rust numerical equivalence (< 1e-4) for BOTH v5 and v6 architectures, actor-only greedy parity, and VecFrontEnv sanity."""
 
 from __future__ import annotations
 
@@ -12,20 +12,22 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "training"))
 from models import (
+    ENTITY_DIM,
     GLOBAL_DIM,
+    MAP_CH,
     NUM_ECON_ACTIONS,
     StartLocationNet,
+    StartLocationNetV6,
     StrategyNet,
+    StrategyNetV6,
     export_fwai,
 )
 
 
-def test_start_net_pytorch_rust_equivalence() -> None:
-    torch.manual_seed(123)
-    model = StartLocationNet().eval()
-
+def _check_start_net_equiv(model: torch.nn.Module, name: str) -> None:
+    model.eval()
     with tempfile.TemporaryDirectory() as td:
-        wpath = Path(td) / "start_test.fwai"
+        wpath = Path(td) / f"{name}.fwai"
         export_fwai(model, wpath)
 
         map_grid = torch.randn(1, 9, 32, 32, dtype=torch.float32)
@@ -51,46 +53,29 @@ def test_start_net_pytorch_rust_equivalence() -> None:
 
         valid_mask = valid[0].numpy()
         max_diff = float(np.max(np.abs(pt_logits[valid_mask] - rs_logits[valid_mask])))
-        assert max_diff < 1e-4, f"StartLocationNet PyTorch vs Rust max_diff={max_diff}"
+        assert max_diff < 1e-4, f"{name} PyTorch vs Rust max_diff={max_diff}"
         assert np.all(rs_logits[~valid_mask] <= -1e8)
 
 
-def test_strategy_net_pytorch_rust_equivalence() -> None:
-    torch.manual_seed(456)
-    model = StrategyNet().eval()
+def test_start_net_v5_and_v6_pytorch_rust_equivalence() -> None:
+    torch.manual_seed(123)
+    _check_start_net_equiv(StartLocationNet(), "start_v5")
+    torch.manual_seed(124)
+    _check_start_net_equiv(StartLocationNetV6(), "start_v6")
 
+
+def _check_strategy_net_equiv(model: torch.nn.Module, name: str) -> None:
+    model.eval()
     with tempfile.TemporaryDirectory() as td:
-        wpath = Path(td) / "strategy_test.fwai"
+        wpath = Path(td) / f"{name}.fwai"
         export_fwai(model, wpath)
 
         g = torch.randn(1, GLOBAL_DIM, dtype=torch.float32)
-        e = torch.randn(1, 16, 32, dtype=torch.float32)
+        e = torch.randn(1, 16, ENTITY_DIM, dtype=torch.float32)
         ev = torch.zeros(1, 16, dtype=torch.bool)
         ev[0, :9] = True
-        mg = torch.randn(1, 8, 16, 16, dtype=torch.float32)
+        mg = torch.randn(1, MAP_CH, 16, 16, dtype=torch.float32)
 
-        with torch.no_grad():
-            ml, rl, el, sl, v = model(g, e, ev, mg)
-
-        rs = front_sim_py.rust_forward_strategy(
-            str(wpath),
-            g[0].numpy(),
-            e[0].numpy(),
-            ev[0].numpy(),
-            mg[0].numpy(),
-        )
-
-        diffs = {
-            "mil": float(np.max(np.abs(ml[0].numpy() - np.asarray(rs["mil_logits"])))),
-            "ratio": float(np.max(np.abs(rl[0].numpy() - np.asarray(rs["ratio_logits"])))),
-            "econ": float(np.max(np.abs(el[0].numpy() - np.asarray(rs["econ_logits"])))),
-            "special": float(np.max(np.abs(sl[0].numpy() - np.asarray(rs["special_logits"])))),
-            "value": abs(float(v[0].item()) - float(rs["value"])),
-        }
-        for k, d in diffs.items():
-            assert d < 1e-4, f"StrategyNet PyTorch vs Rust mismatch on {k}: {d}"
-
-        # Also verify actor-only select_greedy matches full forward masked argmax!
         mil_m = np.ones(52, dtype=bool)
         spc_m = np.ones(81, dtype=bool)
         for k in range(16):
@@ -103,10 +88,50 @@ def test_strategy_net_pytorch_rust_equivalence() -> None:
                 spc_m[1 + 32 + k] = False
                 spc_m[1 + 48 + k] = False
                 spc_m[1 + 64 + k] = False
+
+        with torch.no_grad():
+            if isinstance(model, StrategyNetV6):
+                ml, rl, el, sl, v = model(
+                    g, e, ev, mg, mil_mask=torch.from_numpy(mil_m).unsqueeze(0)
+                )
+            else:
+                ml, rl, el, sl, v = model(g, e, ev, mg)
+
+        rs = front_sim_py.rust_forward_strategy(
+            str(wpath),
+            g[0].numpy(),
+            e[0].numpy(),
+            ev[0].numpy(),
+            mg[0].numpy(),
+        )
+
+        # Compare only legal/valid logits (invalid entity slots are -inf in Rust v6!)
+        diffs = {
+            "mil": float(np.max(np.abs(ml[0].numpy()[mil_m] - np.asarray(rs["mil_logits"])[mil_m]))),
+            "ratio": float(np.max(np.abs(rl[0].numpy() - np.asarray(rs["ratio_logits"])))),
+            "econ": float(np.max(np.abs(el[0].numpy() - np.asarray(rs["econ_logits"])))),
+            "special": float(np.max(np.abs(sl[0].numpy()[spc_m] - np.asarray(rs["special_logits"])[spc_m]))),
+            "value": abs(float(v[0].item()) - float(rs["value"])),
+        }
+        for k, d in diffs.items():
+            assert d < 1e-4, f"{name} PyTorch vs Rust mismatch on {k}: {d}"
+
         assert int(rs["greedy_mil"]) == int(np.where(mil_m, ml[0].numpy(), -1e9).argmax())
         assert int(rs["greedy_ratio"]) == int(rl[0].numpy().argmax())
         assert int(rs["greedy_econ"]) == int(el[0].numpy().argmax())
         assert int(rs["greedy_special"]) == int(np.where(spc_m, sl[0].numpy(), -1e9).argmax())
+
+        if isinstance(model, StrategyNetV6):
+            lat = front_sim_py.bench_strategy_latency_ms(str(wpath), 40)
+            assert lat["is_v6"] is True
+            print(f"\n[StrategyNetV6 Rust CPU latency] p50={lat['p50_ms']:.2f}ms p95={lat['p95_ms']:.2f}ms")
+
+
+def test_strategy_net_v5_and_v6_pytorch_rust_equivalence() -> None:
+    torch.manual_seed(456)
+    _check_strategy_net_equiv(StrategyNet(), "strategy_v5")
+    torch.manual_seed(457)
+    _check_strategy_net_equiv(StrategyNetV6(), "strategy_v6")
 
 
 def test_vec_env_and_masks() -> None:
@@ -125,16 +150,17 @@ def test_vec_env_and_masks() -> None:
     )
     obs = env.reset()
     assert obs["global"].shape == (4, GLOBAL_DIM)
-    assert obs["entities"].shape == (4, 16, 32)
-    assert obs["map_grid"].shape == (4, 8, 16, 16)
+    assert obs["entities"].shape == (4, 16, ENTITY_DIM)
+    assert obs["map_grid"].shape == (4, MAP_CH, 16, 16)
     assert obs["econ_mask"].shape == (4, NUM_ECON_ACTIONS)
+    assert obs["troops"].shape == (4,)
+    assert obs["tn_needs_boat"].shape == (4,)
     assert np.all(obs["mil_mask"].any(axis=-1))
     assert np.all(obs["econ_mask"].any(axis=-1))
     assert np.all(obs["special_mask"].any(axis=-1))
 
-    # Step with teacher steps & verify finiteness + stats drain
     t_obs, tm, tr, te, ts = env.collect_teacher_steps(10)
     assert tm.shape == (40,)
     assert np.all(np.isfinite(t_obs["global"]))
     stats = env.pop_episode_stats()
-    assert "sams_built" in stats and "reserves_started" in stats
+    assert "sams_built" in stats and "reserves_started" in stats and "friends_eps" in stats

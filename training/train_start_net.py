@@ -11,47 +11,8 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from models import StartLocationNet, export_fwai, load_fwai
-
-DEFAULT_TRAIN_MAPS = [
-    "world",
-    "pangaea",
-    "northamerica",
-    "southamerica",
-    "asia",
-    "australia",
-    "mars",
-    "blacksea",
-    "germany",
-    "unitedstates",
-    "russia",
-    "middleeast",
-    "eastasia",
-    "oceania",
-    "mexico",
-    "ukraine",
-    "turkiye",
-    "california",
-    "mena",
-    "marenostrum",
-    "ottomanempire",
-    "worldinverted",
-    "caribbean",
-    "aegean",
-    "archipelagosea",
-    "southeastasia",
-    "newzealand",
-    "iceland",
-    "madagascar",
-    "fourislands",
-    "hawaii",
-    "alps",
-    "caucasus",
-    "straitofgibraltar",
-    "bosphorusstraits",
-    "tourney1",
-]
-DEFAULT_VAL_MAPS = ["europe", "britannia", "africa"]
+from models import StartLocationNet, StartLocationNetV6, export_fwai, load_fwai
+from train_ppo import TRAIN_MAPS as DEFAULT_TRAIN_MAPS, VAL_MAPS as DEFAULT_VAL_MAPS
 
 
 def resolve_maps(maps_root: Path, names: list[str]) -> list[str]:
@@ -91,6 +52,7 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1.5e-3)
     parser.add_argument("--strategy-net", type=str, default=None)
+    parser.add_argument("--arch", type=str, default="v6", choices=["v5", "v6"])
     parser.add_argument("--resume", type=str, default=None)
     parser.add_argument("--out", type=Path, default=Path("weights/start_net.fwai"))
     parser.add_argument("--seed", type=int, default=101)
@@ -149,7 +111,9 @@ def main() -> None:
     tr_map, tr_cx, tr_cy, tr_loc, tr_val, tr_em, tr_sc = to_tensors(train_ds)
     va_map, va_cx, va_cy, va_loc, va_val, va_em, va_sc = to_tensors(val_ds)
 
-    model = StartLocationNet().to(device)
+    model: torch.nn.Module = StartLocationNetV6().to(device) if args.arch == "v6" else StartLocationNet().to(device)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"  Architecture: StartLocationNet {args.arch.upper()} ({n_params:,} params, {n_params*4/1e3:.1f} KB)")
     if args.resume and Path(args.resume).exists():
         load_fwai(model, args.resume)
         print(f"  Resumed weights from {args.resume}")

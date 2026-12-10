@@ -17,18 +17,23 @@ import torch.nn.functional as F
 from models import (
     ENTITY_DIM,
     GLOBAL_DIM,
+    MAP_CH,
     NUM_ECON_ACTIONS,
     StrategyNet,
+    StrategyNetV6,
+    compute_ratio_mask_batch,
     export_fwai,
+    load_fwai,
     load_fwai_warmstart,
     masked_categorical,
     mil_uses_ratio,
 )
 
-# 36 super-diverse training maps spanning continents, archipelagos, islands, straits, mountains, and tourney maps!
+# 64 super-diverse training maps spanning continents, archipelagos, islands, straits, mountains, chokepoints, and tourney maps!
 # Strictly disjoint from VAL_MAPS (europe, britannia, africa), UNTOUCHED_TEST_MAPS (italia, balkans, china, canada),
 # and LOCKED_TEST_MAPS (france, japan, scandinavia, indiansubcontinent)!
 TRAIN_MAPS = [
+    # Original 36 diverse maps
     "world",
     "pangaea",
     "northamerica",
@@ -65,6 +70,35 @@ TRAIN_MAPS = [
     "straitofgibraltar",
     "bosphorusstraits",
     "tourney1",
+    # 28 NEW v6 maps: continents, pure naval archipelagos, straits, and chokepoint arenas!
+    "antarctica",
+    "arctic",
+    "centralamerica",
+    "hornofafrica",
+    "indochina",
+    "korea",
+    "levant",
+    "europeclassic",
+    "vietnam",
+    "gulfofmexico",
+    "falklandislands",
+    "faroeislands",
+    "canaryislands",
+    "channelislands",
+    "galapagos",
+    "zealandia",
+    "vancouverisland",
+    "tierradelfuego",
+    "irishsea",
+    "baikal",
+    "danishstraits",
+    "straitofhormuz",
+    "straitofmalacca",
+    "taiwanstrait",
+    "babelmandebstrait",
+    "caspiansea",
+    "greatlakes",
+    "labyrinth",
 ]
 # Validation maps ONLY for checkpoint selection (untouched: italia, balkans, china, canada; locked: france, japan, scandinavia, indiansubcontinent)
 VAL_MAPS = ["europe", "britannia", "africa"]
@@ -78,7 +112,7 @@ def resolve_maps(maps_root: Path, names: list[str]) -> list[str]:
 
 
 def obs_to_tensors(obs: dict, device: torch.device) -> dict[str, torch.Tensor]:
-    return {
+    out = {
         "global": torch.from_numpy(np.asarray(obs["global"], dtype=np.float32)).to(device, non_blocking=True),
         "entities": torch.from_numpy(np.asarray(obs["entities"], dtype=np.float32)).to(device, non_blocking=True),
         "entity_valid": torch.from_numpy(np.asarray(obs["entity_valid"], dtype=bool)).to(device, non_blocking=True),
@@ -88,6 +122,14 @@ def obs_to_tensors(obs: dict, device: torch.device) -> dict[str, torch.Tensor]:
         "econ_mask": torch.from_numpy(np.asarray(obs["econ_mask"], dtype=bool)).to(device, non_blocking=True),
         "special_mask": torch.from_numpy(np.asarray(obs["special_mask"], dtype=bool)).to(device, non_blocking=True),
     }
+    if "troops" in obs:
+        out["troops"] = torch.from_numpy(np.asarray(obs["troops"], dtype=np.float32)).to(device, non_blocking=True)
+        out["tn_needs_boat"] = torch.from_numpy(np.asarray(obs["tn_needs_boat"], dtype=bool)).to(device, non_blocking=True)
+    else:
+        n = out["global"].shape[0]
+        out["troops"] = torch.full((n,), 100_000.0, device=device)
+        out["tn_needs_boat"] = torch.zeros((n,), dtype=torch.bool, device=device)
+    return out
 
 
 def behavioral_cloning_warmstart(
@@ -202,6 +244,8 @@ def main() -> None:
     parser.add_argument("--ent-coef", type=float, default=0.00035)
     parser.add_argument("--econ-ent-coef", type=float, default=0.00045)
     parser.add_argument("--kl-coef", type=float, default=0.008)
+    parser.add_argument("--fixed-kl-coef", type=float, default=0.004, help="Fixed retention KL to initial distilled/resumed policy")
+    parser.add_argument("--arch", type=str, default="v6", choices=["v5", "v6"])
     parser.add_argument("--vf-coef", type=float, default=0.8)
     parser.add_argument("--shaping-coef", type=float, default=0.5)
     parser.add_argument("--max-dim", type=int, default=110)
@@ -273,7 +317,7 @@ def main() -> None:
         map_dirs=train_maps,
         variant="map16x",
         max_dim=args.max_dim,
-        include_proc=4,
+        include_proc=8,
         ruleset=args.ruleset,
         curriculum_tier=tier,
         opponent_buff=buff,
@@ -287,14 +331,27 @@ def main() -> None:
         seed=args.seed,
     )
 
-    model = StrategyNet().to(device)
+    is_v6 = args.arch == "v6"
+    model: torch.nn.Module = StrategyNetV6().to(device) if is_v6 else StrategyNet().to(device)
     anchor_model = copy.deepcopy(model).to(device).eval()
+    fixed_anchor_model = copy.deepcopy(model).to(device).eval()
     for p in anchor_model.parameters():
         p.requires_grad_(False)
+    for p in fixed_anchor_model.parameters():
+        p.requires_grad_(False)
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"  Architecture: StrategyNet {args.arch.upper()} ({n_params:,} params, {n_params*4/1e6:.2f} MB)", flush=True)
 
     critic_params = (
         list(model.v_fc1.parameters())
         + list(model.v_ln1.parameters())
+        + (
+            list(model.v_res_ln.parameters())
+            + list(model.v_res_fc1.parameters())
+            + list(model.v_res_fc2.parameters())
+            if is_v6
+            else []
+        )
         + list(model.v_fc2.parameters())
         + list(model.v_ln2.parameters())
         + list(model.value_head.parameters())
@@ -316,6 +373,7 @@ def main() -> None:
                 model, rpath, reset_econ_reserve=args.warmstart_reset_econ
             )
             anchor_model.load_state_dict(model.state_dict())
+            fixed_anchor_model.load_state_dict(model.state_dict())
             print(
                 f"  Warm-started StrategyNet from {rpath} (exact={exact_c}, expanded={part_c}, "
                 f"reset_econ_reserve={args.warmstart_reset_econ})"
@@ -330,6 +388,10 @@ def main() -> None:
                 anchor_model.load_state_dict(ckpt["anchor"])
             else:
                 anchor_model.load_state_dict(model.state_dict())
+            if "fixed_anchor" in ckpt:
+                fixed_anchor_model.load_state_dict(ckpt["fixed_anchor"])
+            else:
+                fixed_anchor_model.load_state_dict(anchor_model.state_dict())
             if "optimizer" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer"])
             if "critic_opt" in ckpt:
@@ -363,6 +425,7 @@ def main() -> None:
             lr=1e-3,
         )
         anchor_model.load_state_dict(model.state_dict())
+        fixed_anchor_model.load_state_dict(model.state_dict())
         export_fwai(model, args.out)
         league_p0 = args.checkpoint_dir / "league_0.fwai"
         export_fwai(model, league_p0)
@@ -380,7 +443,7 @@ def main() -> None:
     b_global = torch.zeros((T, N, GLOBAL_DIM), device=device)
     b_entities = torch.zeros((T, N, 16, ENTITY_DIM), device=device)
     b_ent_val = torch.zeros((T, N, 16), dtype=torch.bool, device=device)
-    b_map = torch.zeros((T, N, 8, 16, 16), device=device)
+    b_map = torch.zeros((T, N, MAP_CH, 16, 16), device=device)
     b_mil_m = torch.zeros((T, N, 52), dtype=torch.bool, device=device)
     b_rat_m = torch.zeros((T, N, 5), dtype=torch.bool, device=device)
     b_eco_m = torch.zeros((T, N, NUM_ECON_ACTIONS), dtype=torch.bool, device=device)
@@ -401,9 +464,10 @@ def main() -> None:
         # Smooth cosine LR decay down to 12% of base LR for super-clean late convergence
         cos_mult = 0.5 * (1.0 + float(np.cos(np.pi * min(prog, 1.0))))
         lr_now = args.lr * (0.12 + 0.88 * cos_mult)
-        ent_now = args.ent_coef * (0.20 + 0.80 * (1.0 - prog))
-        econ_ent_now = args.econ_ent_coef * (0.12 + 0.88 * (1.0 - prog))
-        kl_now = args.kl_coef * (0.10 + 0.90 * (1.0 - prog))
+        ent_now = args.ent_coef * (0.25 + 0.75 * (1.0 - prog))
+        econ_ent_now = args.econ_ent_coef * (0.20 + 0.80 * (1.0 - prog))
+        kl_now = args.kl_coef * (0.15 + 0.85 * (1.0 - prog))
+        fixed_kl_now = args.fixed_kl_coef * (0.20 + 0.80 * (1.0 - prog))
         for pg in optimizer.param_groups:
             pg["lr"] = lr_now
 
@@ -415,21 +479,32 @@ def main() -> None:
                 b_ent_val[step] = obs["entity_valid"]
                 b_map[step] = obs["map_grid"]
                 b_mil_m[step] = obs["mil_mask"]
-                b_rat_m[step] = obs["ratio_mask"]
                 b_eco_m[step] = obs["econ_mask"]
                 b_spc_m[step] = obs["special_mask"]
 
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    ml, rl, el, sl, v = model(
-                        obs["global"], obs["entities"], obs["entity_valid"], obs["map_grid"]
-                    )
-                ml, rl, el, sl, v = ml.float(), rl.float(), el.float(), sl.float(), v.float()
+                    if is_v6:
+                        ah, ee, ml, el, sl, v = model.encode_backbone(
+                            obs["global"], obs["entities"], obs["entity_valid"], obs["map_grid"]
+                        )
+                    else:
+                        ml, rl, el, sl, v = model(
+                            obs["global"], obs["entities"], obs["entity_valid"], obs["map_grid"]
+                        )
+                ml, el, sl, v = ml.float(), el.float(), sl.float(), v.float()
                 dm = masked_categorical(ml, obs["mil_mask"])
-                dr = masked_categorical(rl, obs["ratio_mask"])
+                am = dm.sample()
+                cond_r_mask = compute_ratio_mask_batch(am, obs["troops"], obs["tn_needs_boat"])
+                b_rat_m[step] = cond_r_mask
+                if is_v6:
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        rl = model.ratio_logits_for(ah, ee, obs["entity_valid"], am)
+                rl = rl.float()
+
+                dr = masked_categorical(rl, cond_r_mask)
                 de = masked_categorical(el, obs["econ_mask"])
                 ds = masked_categorical(sl, obs["special_mask"])
 
-                am = dm.sample()
                 ar = dr.sample()
                 ae = de.sample()
                 as_ = ds.sample()
@@ -444,8 +519,10 @@ def main() -> None:
                 b_logp[step] = logp
                 b_val[step] = v
 
+                # Single packed GPU->CPU transfer for all 4 actions!
+                acts_np = torch.stack([am, ar, ae, as_], dim=0).cpu().numpy()
                 next_obs_d, rews, dones, wons, places = env.step(
-                    am.cpu().numpy(), ar.cpu().numpy(), ae.cpu().numpy(), as_.cpu().numpy()
+                    acts_np[0], acts_np[1], acts_np[2], acts_np[3]
                 )
                 b_rew[step] = torch.from_numpy(np.asarray(rews, dtype=np.float32)).to(device, non_blocking=True)
                 b_done[step] = torch.from_numpy(np.asarray(dones, dtype=np.float32)).to(device, non_blocking=True)
@@ -483,7 +560,7 @@ def main() -> None:
         f_g = b_global.reshape(B, GLOBAL_DIM)
         f_e = b_entities.reshape(B, 16, ENTITY_DIM)
         f_ev = b_ent_val.reshape(B, 16)
-        f_m = b_map.reshape(B, 8, 16, 16)
+        f_m = b_map.reshape(B, MAP_CH, 16, 16)
         f_mm = b_mil_m.reshape(B, 52)
         f_rm = b_rat_m.reshape(B, 5)
         f_em = b_eco_m.reshape(B, NUM_ECON_ACTIONS)
@@ -514,7 +591,11 @@ def main() -> None:
             for start in range(0, B, args.minibatch_size):
                 idx = perm[start : start + args.minibatch_size]
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                    ml, rl, el, sl, v_new = model(f_g[idx], f_e[idx], f_ev[idx], f_m[idx])
+                    ml, rl, el, sl, v_new = model(
+                        f_g[idx], f_e[idx], f_ev[idx], f_m[idx],
+                        mil_action=f_am[idx],
+                        detach_critic_enc=in_warmup,
+                    )
                 ml, rl, el, sl, v_new = ml.float(), rl.float(), el.float(), sl.float(), v_new.float()
                 v_loss = 0.5 * ((v_new - f_ret[idx]) ** 2).mean()
 
@@ -539,7 +620,6 @@ def main() -> None:
                     + de.log_prob(f_ae[idx])
                     + ds.log_prob(f_as[idx])
                 )
-                # Proper per-step expected entropy (no 10x amplification on sparse active econ steps!)
                 econ_active = (f_em[idx].sum(dim=-1) > 1).float()
                 econ_ent = (de.entropy() * econ_active).mean()
                 econ_ent_active_log = (de.entropy() * econ_active).sum() / econ_active.sum().clamp(min=1.0)
@@ -558,7 +638,9 @@ def main() -> None:
                 if kl_now > 0.0:
                     with torch.no_grad():
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                            aml, arl, ael, asl, _ = anchor_model(f_g[idx], f_e[idx], f_ev[idx], f_m[idx])
+                            aml, arl, ael, asl, _ = anchor_model(
+                                f_g[idx], f_e[idx], f_ev[idx], f_m[idx], mil_action=f_am[idx]
+                            )
                         aml, arl, ael, asl = aml.float(), arl.float(), ael.float(), asl.float()
                     anchor_kl = (
                         masked_kl(ml, aml, f_mm[idx])
@@ -568,6 +650,22 @@ def main() -> None:
                     ).mean()
                 else:
                     anchor_kl = torch.tensor(0.0, device=device)
+
+                if fixed_kl_now > 0.0:
+                    with torch.no_grad():
+                        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                            fml, frl, fel, fsl, _ = fixed_anchor_model(
+                                f_g[idx], f_e[idx], f_ev[idx], f_m[idx], mil_action=f_am[idx]
+                            )
+                        fml, frl, fel, fsl = fml.float(), frl.float(), fel.float(), fsl.float()
+                    fixed_kl = (
+                        masked_kl(ml, fml, f_mm[idx])
+                        + use_r * masked_kl(rl, frl, f_rm[idx])
+                        + masked_kl(el, fel, f_em[idx])
+                        + masked_kl(sl, fsl, f_sm[idx])
+                    ).mean()
+                else:
+                    fixed_kl = torch.tensor(0.0, device=device)
 
                 mb_adv = f_adv[idx]
                 pg1 = -mb_adv * ratio
@@ -579,6 +677,7 @@ def main() -> None:
                     - ent_now * other_ent
                     - econ_ent_now * econ_ent
                     + kl_now * anchor_kl
+                    + fixed_kl_now * fixed_kl
                 )
 
                 optimizer.zero_grad(set_to_none=True)
@@ -610,10 +709,11 @@ def main() -> None:
             bf_str = f"{st['buff_wins']/st['buff_eps']*100:4.0f}%" if st["buff_eps"] > 0 else "  - "
             lg_str = f"{st['league_wins']/st['league_eps']*100:4.0f}%" if st["league_eps"] > 0 else "  - "
             cr_str = f"{st['crowded_wins']/st['crowded_eps']*100:4.0f}%" if st.get("crowded_eps", 0) > 0 else "  - "
+            fr_str = f"{st['friends_wins']/st['friends_eps']*100:4.0f}%" if st.get("friends_eps", 0) > 0 else "  - "
             tag = "CRITIC_WARMUP" if in_warmup else label
             print(
                 f"Upd {update:04d}/{args.updates} [{tag}] | wr={roll_wr*100:5.1f}% conq={conq_pct:4.0f}% "
-                f"(Crd={cr_str} GH={gh_str} Exp={ex_str} Buf={bf_str} Lge={lg_str}) "
+                f"(Crd={cr_str} Frd={fr_str} GH={gh_str} Exp={ex_str} Buf={bf_str} Lge={lg_str}) "
                 f"| pl={roll_pl:.2f} | EV={explained_var:+.2f} vf={v_loss_acc/max(mb_cnt,1):.4f} "
                 f"ent={ent_acc/max(mb_cnt,1):.2f}/{econ_ent_acc/max(mb_cnt,1):.2f} kl={approx_kl_acc/max(mb_cnt,1):.4f} "
                 f"| SAM={st['sams_built']/ep_n:.2f} Silo={st['silos_built']/ep_n:.2f} Hyd={st['hydro_fired']/ep_n:.2f} "
@@ -655,8 +755,13 @@ def main() -> None:
             )
             eval_crowded = front_sim_py.evaluate_rust_agent(
                 map_dirs=val_maps, num_games=eg_half, variant="map16x", max_dim=args.eval_max_dim,
-                ruleset=eval_rs, opponent_tier=4, opponent_buff=1.10, num_humans=1, num_bots=18,
+                ruleset=eval_rs, opponent_tier=4, opponent_buff=1.0, num_humans=1, num_bots=18,
                 max_ticks=args.max_ticks, start_net_path=start_net_path, strategy_net_path=str(tmp_w), seed=13333,
+            )
+            eval_friends = front_sim_py.evaluate_rust_agent(
+                map_dirs=val_maps, num_games=eg_half, variant="map16x", max_dim=args.eval_max_dim,
+                ruleset=eval_rs, opponent_tier=5, opponent_buff=1.0, num_humans=3, num_bots=16,
+                max_ticks=args.max_ticks, start_net_path=start_net_path, strategy_net_path=str(tmp_w), seed=14444,
             )
             eval_6p_b15 = front_sim_py.evaluate_rust_agent(
                 map_dirs=val_maps, num_games=eg_half, variant="map16x", max_dim=args.eval_max_dim,
@@ -675,21 +780,21 @@ def main() -> None:
             wr4g = eval_4p_gh["win_rate"]
             wr6g = eval_6p_gh["win_rate"]
             wrcrd = eval_crowded["win_rate"]
+            wrfrd = eval_friends["win_rate"]
             conq_crd = eval_crowded["conquest_wins"] / max(eval_crowded["games"], 1)
             conq_6p = eval_6p["conquest_wins"] / max(eval_6p["games"], 1)
             wrb15 = eval_6p_b15["win_rate"]
             wrb20 = eval_6p_b20["win_rate"]
 
-            core = [wr2, wr4, wr6, wr4g, wr6g, wrcrd]
+            core = [wr2, wr4, wr6, wr4g, wr6g, wrcrd, wrfrd]
             mean_core = float(np.mean(core))
             min_core = float(min(core))
             deficit_90 = float(sum(max(0.0, 0.90 - w) for w in core))
-            # Selection score balances 6p Expert/GoodHuman, Crowded Real-Server Nations, true Conquest rate, and +15%/+20% Buffed!
-            sel_score = mean_core - 0.55 * deficit_90 + 0.14 * wrb15 + 0.14 * wrb20 + 0.10 * (0.5 * conq_crd + 0.5 * conq_6p)
+            sel_score = mean_core - 0.50 * deficit_90 + 0.14 * wrb15 + 0.14 * wrb20 + 0.12 * (0.5 * conq_crd + 0.5 * conq_6p)
             last_val_min_core = min_core
 
             print(
-                f"  [VAL {eval_rs.upper()}] Crd={wrcrd*100:5.1f}%(cq={conq_crd*100:4.0f}%) "
+                f"  [VAL {eval_rs.upper()}] Crd={wrcrd*100:5.1f}%(cq={conq_crd*100:4.0f}%) Frd={wrfrd*100:5.1f}% "
                 f"| Exp(1v1={wr2*100:5.1f}% 4p={wr4*100:5.1f}% 6p={wr6*100:5.1f}% cq={conq_6p*100:4.0f}%) "
                 f"| GH(4p={wr4g*100:5.1f}% 6p={wr6g*100:5.1f}%) "
                 f"| Buf(+15%={wrb15*100:5.1f}% +20%={wrb20*100:5.1f}%) "
@@ -704,6 +809,7 @@ def main() -> None:
                 "roll_wr": roll_wr,
                 "explained_var": explained_var,
                 "val_crowded_wr": wrcrd,
+                "val_friends_wr": wrfrd,
                 "val_crowded_conq": conq_crd,
                 "val_1v1_wr": wr2,
                 "val_4p_wr": wr4,
@@ -724,6 +830,7 @@ def main() -> None:
             ckpt_payload = {
                 "model": model.state_dict(),
                 "anchor": anchor_model.state_dict(),
+                "fixed_anchor": fixed_anchor_model.state_dict(),
                 "optimizer": optimizer.state_dict(),
                 "critic_opt": critic_opt.state_dict(),
                 "update": update,

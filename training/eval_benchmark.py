@@ -64,12 +64,14 @@ def main() -> None:
         ("FW | Seen Maps      | 6p FFA vs All 5 Experts (10b)", seen, "frontwars", 2, 1.0, 6, 10, args.max_dim),
         ("FW | Untouched Test | 6p FFA vs Buffed +15% Experts", test, "frontwars", 3, 1.15, 6, 10, args.max_dim),
         ("FW | Untouched Test | 6p FFA vs Buffed +20% Experts", test, "frontwars", 3, 1.20, 6, 10, args.max_dim),
-        ("FW | Untouched Test | Crowded 24 Nations+18b (Hard)", test, "frontwars", 4, 1.10, 1, 18, args.max_dim),
-        ("FW | Locked New4    | Crowded 24 Nations+18b (Hard)", locked, "frontwars", 4, 1.10, 1, 18, args.max_dim),
+        ("FW | Untouched Test | Crowded 24 Nations+18b (Hard)", test, "frontwars", 4, 1.0, 1, 18, args.max_dim),
+        ("FW | Locked New4    | Crowded 24 Nations+18b (Hard)", locked, "frontwars", 4, 1.0, 1, 18, args.max_dim),
+        ("FW | Untouched Test | Friends(3)+Nations+16b (Hard)", test, "frontwars", 5, 1.0, 3, 16, args.max_dim),
         ("OF | Untouched Test | 4p FFA vs Experts (10b)", test, "openfront", 2, 1.0, 4, 10, args.max_dim),
         ("OF | Untouched Test | 6p FFA vs All 5 Experts (10b)", test, "openfront", 2, 1.0, 6, 10, args.max_dim),
         ("OF | Locked New4    | 6p FFA vs All 5 Experts (10b)", locked, "openfront", 2, 1.0, 6, 10, args.max_dim),
-        ("OF | Untouched Test | Crowded 24 Nations+18b (Hard)", test, "openfront", 4, 1.10, 1, 18, args.max_dim),
+        ("OF | Untouched Test | Crowded 24 Nations+18b (Hard)", test, "openfront", 4, 1.0, 1, 18, args.max_dim),
+        ("OF | Untouched Test | Friends(3)+Nations+16b (Hard)", test, "openfront", 5, 1.0, 3, 16, args.max_dim),
         ("FW | Higher-Res 220 | 6p FFA vs All 5 Experts (10b)", test, "frontwars", 2, 1.0, 6, 10, 220),
     ]
 

@@ -574,14 +574,18 @@ pub fn execute_strategy_decision_with_state(
 
 fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) -> Option<u32> {
     // Filter by target AND ANY shared water component FIRST (handles narrow isthmuses cleanly!),
-    // then score up to 64 evenly sampled valid landing tiles by proximity, no DefensePost, Plains, and local land!
+    // then score up to 64 valid landing tiles by true shore-to-shore travel distance, enemy Warship avoidance,
+    // DefensePost avoidance, terrain speed, and proximity to undefended enemy cities/ports!
     let mut my_wcomps: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    let mut my_shores: Vec<(f64, f64)> = Vec::new();
     for &sh in &sim.map.shore_tiles {
         if sim.owner(sh) == pid {
             let (wcs, cnt) = sim.map.adjacent_water_comps(sh);
             for &wc in &wcs[..cnt] {
                 my_wcomps.insert(wc);
             }
+            let (sx, sy) = sim.map.coords(sh);
+            my_shores.push((sx as f64, sy as f64));
         }
     }
     if my_wcomps.is_empty() {
@@ -604,11 +608,13 @@ fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) 
         return None;
     }
 
-    let (my_cx, my_cy) = sim.players[pid as usize].centroid();
+    let my_shore_step = (my_shores.len() / 24).max(1);
+    let my_shores_sampled: Vec<(f64, f64)> = my_shores.into_iter().step_by(my_shore_step).collect();
     let map_diag = ((sim.map.width as f64).powi(2) + (sim.map.height as f64).powi(2))
         .sqrt()
         .max(1.0);
     let dp_r2 = (sim.map.scaled_radius(30.0).powi(2)) as i64;
+    let warship_r2 = (sim.map.scaled_radius(130.0).powi(2)) as i64;
     let step = (valid_shores.len() / 64).max(1);
     let mut best: Option<(f64, u32)> = None;
     for &sh in valid_shores.iter().step_by(step) {
@@ -619,14 +625,27 @@ fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) 
                     && s.unit_type == UnitType::DefensePost
                     && sim.map.dist_sq(s.tile, sh) <= dp_r2
             });
+        let near_enemy_warship = sim.warships.iter().any(|w| {
+            w.alive
+                && w.owner != pid
+                && !sim.is_allied(pid, w.owner)
+                && sim.map.dist_sq(w.tile, sh) <= warship_r2
+        });
         let (sx, sy) = sim.map.coords(sh);
-        let dist_norm = (((sx as f64 - my_cx).powi(2) + (sy as f64 - my_cy).powi(2)).sqrt()) / map_diag;
+        let min_d2 = my_shores_sampled
+            .iter()
+            .map(|&(mx, my)| (sx as f64 - mx).powi(2) + (sy as f64 - my).powi(2))
+            .fold(f64::INFINITY, f64::min);
+        let dist_norm = min_d2.sqrt() / map_diag;
         let terrain_sc = match sim.map.terrain_type(sh) {
             front_sim::TerrainType::Plains => 2.2,
             front_sim::TerrainType::Highland => 1.0,
             _ => -0.5,
         };
-        let sc = (if has_dp { -6.0 } else { 3.0 }) + terrain_sc - dist_norm * 3.5;
+        let sc = (if has_dp { -6.0 } else { 3.0 })
+            + (if near_enemy_warship { -5.0 } else { 0.0 })
+            + terrain_sc
+            - dist_norm * 5.5;
         if best.map_or(true, |(bs, _)| sc > bs) {
             best = Some((sc, sh));
         }

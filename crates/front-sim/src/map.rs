@@ -62,6 +62,8 @@ pub struct GameMap {
     pub ref_height: u32,
     pub linear_scale: f64,
     pub area_scale: f64,
+    /// True when native reference dimensions correspond to Compact (`map4x`) scale rather than Normal (`map`)
+    pub is_compact_scale: bool,
     pub terrain_bytes: Vec<u8>,
     pub num_land_tiles: u32,
     /// Water connected component ID (0 = land/impassable, >=1 = water component)
@@ -124,7 +126,7 @@ impl GameMap {
             })
             .collect();
 
-        Ok(Self::from_raw(
+        let mut m = Self::from_raw(
             manifest.name.clone(),
             dims.width,
             dims.height,
@@ -132,14 +134,25 @@ impl GameMap {
             dims.height,
             raw,
             nations,
-        ))
+        );
+        m.is_compact_scale = variant == "map4x" || (dims.width * dims.height * 2 <= manifest.map.width * manifest.map.height);
+        Ok(m)
     }
 
     /// Load a real OpenFrontIO or FrontWars map directory.
     /// `variant`: `"map"`, `"mini_map"`, `"map4x"`, or `"map16x"` (falls back to `"map"` if missing).
     /// `max_dim`: if `Some(m)` and `max(w, h) > m`, downsamples cleanly while preserving `linear_scale`
-    /// relative to the full `manifest.map` dimensions!
+    /// relative to either `manifest.map` (`Normal`, `compact_ref=false`) or `manifest.map4x` (`Compact`, `compact_ref=true`).
     pub fn load_from_dir(dir: &Path, variant: &str, max_dim: Option<u32>) -> Result<Self> {
+        Self::load_from_dir_with_ref(dir, variant, max_dim, false)
+    }
+
+    pub fn load_from_dir_with_ref(
+        dir: &Path,
+        variant: &str,
+        max_dim: Option<u32>,
+        compact_ref: bool,
+    ) -> Result<Self> {
         let manifest_path = dir.join("manifest.json");
         let manifest_str = fs::read_to_string(&manifest_path)
             .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
@@ -167,11 +180,19 @@ impl GameMap {
             dims.height
         );
 
-        let ref_w = manifest.map.width;
-        let ref_h = manifest.map.height;
+        let (ref_w, ref_h, is_compact) = if compact_ref {
+            if let Some(ref m4) = manifest.map4x {
+                (m4.width, m4.height, true)
+            } else {
+                ((manifest.map.width / 2).max(16), (manifest.map.height / 2).max(16), true)
+            }
+        } else {
+            (manifest.map.width, manifest.map.height, false)
+        };
 
-        let base_scale_x = (dims.width as f64) / (ref_w as f64);
-        let base_scale_y = (dims.height as f64) / (ref_h as f64);
+        // Manifest nation coordinates are always in `manifest.map` pixel space!
+        let base_scale_x = (dims.width as f64) / (manifest.map.width.max(1) as f64);
+        let base_scale_y = (dims.height as f64) / (manifest.map.height.max(1) as f64);
 
         let nations: Vec<NationSpawn> = manifest
             .nations
@@ -198,6 +219,7 @@ impl GameMap {
             raw,
             nations,
         );
+        map.is_compact_scale = is_compact;
 
         if let Some(m) = max_dim {
             if map.width > m || map.height > m {
@@ -274,6 +296,7 @@ impl GameMap {
             ref_height,
             linear_scale,
             area_scale,
+            is_compact_scale: false,
             terrain_bytes,
             num_land_tiles,
             water_comp,
@@ -356,7 +379,7 @@ impl GameMap {
             })
             .collect();
 
-        Self::from_raw(
+        let mut ds = Self::from_raw(
             format!("{}_{}x{}", self.name, nw, nh),
             nw,
             nh,
@@ -364,7 +387,9 @@ impl GameMap {
             self.ref_height,
             bytes,
             nations,
-        )
+        );
+        ds.is_compact_scale = self.is_compact_scale;
+        ds
     }
 
     /// Generate a diverse procedural training map (continents, seas, mountain ridges, bays)

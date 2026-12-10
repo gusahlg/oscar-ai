@@ -599,9 +599,9 @@ fn compute_candidate_local_features(
     f
 }
 
-/// Pure-Rust Start-Location Neural Network (`StartLocationNet`) matching PyTorch architecture 1:1.
+/// Legacy v5 StartLocationNet (23K params).
 #[derive(Debug, Clone)]
-pub struct StartLocationNet {
+struct StartNetV5 {
     conv1: Conv2dLayer, // 9 -> 32, k=3, p=1
     conv2: Conv2dLayer, // 32 -> 32, k=3, p=1
     conv3: Conv2dLayer, // 32 -> 16, k=3, p=1
@@ -612,6 +612,33 @@ pub struct StartLocationNet {
     head: LinearLayer, // 64 -> 1
 }
 
+/// Multiscale Dilated StartLocationNet v6 (~187K params, 33x33 full-map receptive field + global context!).
+#[derive(Debug, Clone)]
+struct StartNetV6 {
+    ms_conv1: Conv2dLayer, // 9 -> 32, k=3, s=1, p=1 (32x32)
+    ms_conv2: Conv2dLayer, // 32 -> 48, k=3, s=2, p=1 (16x16)
+    ms_conv3: Conv2dLayer, // 48 -> 64, k=3, s=2, p=1 (8x8)
+    ms_res1: Conv2dLayer,  // 64 -> 64, k=3, s=1, p=1, d=1 (8x8)
+    ms_res2: Conv2dLayer,  // 64 -> 64, k=3, s=1, p=2, d=2 (8x8)
+    fc1: LinearLayer,      // 224 (32+48+64+64+16) -> 192
+    ln1: LayerNormLayer,
+    fc2: LinearLayer,      // 192 -> 128
+    ln2: LayerNormLayer,
+    head: LinearLayer,     // 128 -> 1
+}
+
+#[derive(Debug, Clone)]
+enum StartArch {
+    V5(StartNetV5),
+    V6(StartNetV6),
+}
+
+/// Pure-Rust Start-Location Neural Network (`StartLocationNet`, auto-detecting v5 or v6 weights!).
+#[derive(Debug, Clone)]
+pub struct StartLocationNet {
+    arch: StartArch,
+}
+
 impl StartLocationNet {
     pub fn load(path: &Path) -> Result<Self> {
         let store = WeightStore::load(path)?;
@@ -619,55 +646,140 @@ impl StartLocationNet {
     }
 
     pub fn from_store(store: &WeightStore) -> Result<Self> {
-        Ok(Self {
-            conv1: Conv2dLayer::from_store(store, "conv1", 1, 1)?,
-            conv2: Conv2dLayer::from_store(store, "conv2", 1, 1)?,
-            conv3: Conv2dLayer::from_store(store, "conv3", 1, 1)?,
-            fc1: LinearLayer::from_store(store, "fc1")?,
-            ln1: LayerNormLayer::from_store(store, "ln1")?,
-            fc2: LinearLayer::from_store(store, "fc2")?,
-            ln2: LayerNormLayer::from_store(store, "ln2")?,
-            head: LinearLayer::from_store(store, "head")?,
-        })
+        if store.tensors.contains_key("ms_conv2.weight") {
+            Ok(Self {
+                arch: StartArch::V6(StartNetV6 {
+                    ms_conv1: Conv2dLayer::from_store(store, "ms_conv1", 1, 1)?,
+                    ms_conv2: Conv2dLayer::from_store(store, "ms_conv2", 2, 1)?,
+                    ms_conv3: Conv2dLayer::from_store(store, "ms_conv3", 2, 1)?,
+                    ms_res1: Conv2dLayer::from_store_dilated(store, "ms_res1", 1, 1, 1)?,
+                    ms_res2: Conv2dLayer::from_store_dilated(store, "ms_res2", 1, 2, 2)?,
+                    fc1: LinearLayer::from_store(store, "fc1")?,
+                    ln1: LayerNormLayer::from_store(store, "ln1")?,
+                    fc2: LinearLayer::from_store(store, "fc2")?,
+                    ln2: LayerNormLayer::from_store(store, "ln2")?,
+                    head: LinearLayer::from_store(store, "head")?,
+                }),
+            })
+        } else {
+            Ok(Self {
+                arch: StartArch::V5(StartNetV5 {
+                    conv1: Conv2dLayer::from_store(store, "conv1", 1, 1)?,
+                    conv2: Conv2dLayer::from_store(store, "conv2", 1, 1)?,
+                    conv3: Conv2dLayer::from_store(store, "conv3", 1, 1)?,
+                    fc1: LinearLayer::from_store(store, "fc1")?,
+                    ln1: LayerNormLayer::from_store(store, "ln1")?,
+                    fc2: LinearLayer::from_store(store, "fc2")?,
+                    ln2: LayerNormLayer::from_store(store, "ln2")?,
+                    head: LinearLayer::from_store(store, "head")?,
+                }),
+            })
+        }
     }
 
     /// Score all 64 candidates (returns `[64]` raw logits; invalid slots set to `-1e9`).
     pub fn score_candidates(&self, feats: &StartFeatures) -> Vec<f32> {
-        let (mut x1, h1, w1) = self.conv1.forward(&feats.map_grid, START_GRID, START_GRID);
-        silu_inplace(&mut x1);
-        let (mut x2, h2, w2) = self.conv2.forward(&x1, h1, w1);
-        // Residual connection
-        for i in 0..x2.len() {
-            x2[i] += x1[i];
-        }
-        silu_inplace(&mut x2);
-        let (mut emb_map, eh, ew) = self.conv3.forward(&x2, h2, w2);
-        silu_inplace(&mut emb_map);
-        let ehw = eh * ew;
+        match &self.arch {
+            StartArch::V5(m) => {
+                let (mut x1, h1, w1) = m.conv1.forward(&feats.map_grid, START_GRID, START_GRID);
+                silu_inplace(&mut x1);
+                let (mut x2, h2, w2) = m.conv2.forward(&x1, h1, w1);
+                for i in 0..x2.len() {
+                    x2[i] += x1[i];
+                }
+                silu_inplace(&mut x2);
+                let (mut emb_map, eh, ew) = m.conv3.forward(&x2, h2, w2);
+                silu_inplace(&mut emb_map);
+                let ehw = eh * ew;
 
-        let mut logits = vec![-1e9f32; START_CANDIDATES];
-        let mut inp = [0.0f32; 16 + START_LOCAL_DIM];
-        for i in 0..START_CANDIDATES {
-            if !feats.candidate_valid[i] {
-                continue;
-            }
-            let (cx, cy) = feats.candidate_cells[i];
-            let cell_idx = cy * ew + cx;
-            for ch in 0..16 {
-                inp[ch] = emb_map[ch * ehw + cell_idx];
-            }
-            let loff = i * START_LOCAL_DIM;
-            inp[16..].copy_from_slice(&feats.candidate_local[loff..loff + START_LOCAL_DIM]);
+                let mut logits = vec![-1e9f32; START_CANDIDATES];
+                let mut inp = [0.0f32; 16 + START_LOCAL_DIM];
+                for i in 0..START_CANDIDATES {
+                    if !feats.candidate_valid[i] {
+                        continue;
+                    }
+                    let (cx, cy) = feats.candidate_cells[i];
+                    let cell_idx = cy * ew + cx;
+                    for ch in 0..16 {
+                        inp[ch] = emb_map[ch * ehw + cell_idx];
+                    }
+                    let loff = i * START_LOCAL_DIM;
+                    inp[16..].copy_from_slice(&feats.candidate_local[loff..loff + START_LOCAL_DIM]);
 
-            let mut h = self.fc1.forward(&inp);
-            self.ln1.forward_inplace(&mut h);
-            silu_inplace(&mut h);
-            let mut h2 = self.fc2.forward(&h);
-            self.ln2.forward_inplace(&mut h2);
-            silu_inplace(&mut h2);
-            logits[i] = self.head.forward(&h2)[0];
+                    let mut h = m.fc1.forward(&inp);
+                    m.ln1.forward_inplace(&mut h);
+                    silu_inplace(&mut h);
+                    let mut h2 = m.fc2.forward(&h);
+                    m.ln2.forward_inplace(&mut h2);
+                    silu_inplace(&mut h2);
+                    logits[i] = m.head.forward(&h2)[0];
+                }
+                logits
+            }
+            StartArch::V6(m) => {
+                let (mut f1, h1, w1) = m.ms_conv1.forward(&feats.map_grid, START_GRID, START_GRID);
+                silu_inplace(&mut f1);
+                let (mut f2, h2, w2) = m.ms_conv2.forward(&f1, h1, w1);
+                silu_inplace(&mut f2);
+                let (mut f3, h3, w3) = m.ms_conv3.forward(&f2, h2, w2);
+                silu_inplace(&mut f3);
+                let (mut r1, _, _) = m.ms_res1.forward(&f3, h3, w3);
+                silu_inplace(&mut r1);
+                let (mut f3_res, _, _) = m.ms_res2.forward(&r1, h3, w3);
+                for i in 0..f3_res.len() {
+                    f3_res[i] += f3[i];
+                }
+                silu_inplace(&mut f3_res);
+
+                let hw1 = h1 * w1;
+                let hw2 = h2 * w2;
+                let hw3 = h3 * w3;
+                let mut g_avg = [0.0f32; 64];
+                let inv_hw3 = 1.0 / (hw3.max(1) as f32);
+                for ch in 0..64 {
+                    let sl = &f3_res[ch * hw3..(ch + 1) * hw3];
+                    g_avg[ch] = sl.iter().sum::<f32>() * inv_hw3;
+                }
+
+                let mut logits = vec![-1e9f32; START_CANDIDATES];
+                let mut inp = [0.0f32; 32 + 48 + 64 + 64 + START_LOCAL_DIM];
+                let mut h_buf = vec![0.0f32; 192];
+                let mut h2_buf = vec![0.0f32; 128];
+                let mut out_buf = [0.0f32; 1];
+
+                for i in 0..START_CANDIDATES {
+                    if !feats.candidate_valid[i] {
+                        continue;
+                    }
+                    let (cx, cy) = feats.candidate_cells[i];
+                    let c1_idx = cy * w1 + cx;
+                    let c2_idx = (cy / 2).min(h2 - 1) * w2 + (cx / 2).min(w2 - 1);
+                    let c3_idx = (cy / 4).min(h3 - 1) * w3 + (cx / 4).min(w3 - 1);
+                    for ch in 0..32 {
+                        inp[ch] = f1[ch * hw1 + c1_idx];
+                    }
+                    for ch in 0..48 {
+                        inp[32 + ch] = f2[ch * hw2 + c2_idx];
+                    }
+                    for ch in 0..64 {
+                        inp[80 + ch] = f3_res[ch * hw3 + c3_idx];
+                    }
+                    inp[144..208].copy_from_slice(&g_avg);
+                    let loff = i * START_LOCAL_DIM;
+                    inp[208..224].copy_from_slice(&feats.candidate_local[loff..loff + START_LOCAL_DIM]);
+
+                    m.fc1.forward_into(&inp, &mut h_buf);
+                    m.ln1.forward_inplace(&mut h_buf);
+                    silu_inplace(&mut h_buf);
+                    m.fc2.forward_into(&h_buf, &mut h2_buf);
+                    m.ln2.forward_inplace(&mut h2_buf);
+                    silu_inplace(&mut h2_buf);
+                    m.head.forward_into(&h2_buf, &mut out_buf);
+                    logits[i] = out_buf[0];
+                }
+                logits
+            }
         }
-        logits
     }
 
     pub fn pick_best_tile(&self, feats: &StartFeatures) -> Option<TileRef> {

@@ -108,6 +108,31 @@ impl WeightStore {
 // Fast Pure-Rust Inference Primitives (Exact PyTorch Layout & Semantics!)
 // =========================================================================
 
+#[inline(always)]
+pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut acc = [0.0f32; 8];
+    let ac = a.chunks_exact(8);
+    let bc = b.chunks_exact(8);
+    let a_rem = ac.remainder();
+    let b_rem = bc.remainder();
+    for (ax, bx) in ac.zip(bc) {
+        acc[0] += ax[0] * bx[0];
+        acc[1] += ax[1] * bx[1];
+        acc[2] += ax[2] * bx[2];
+        acc[3] += ax[3] * bx[3];
+        acc[4] += ax[4] * bx[4];
+        acc[5] += ax[5] * bx[5];
+        acc[6] += ax[6] * bx[6];
+        acc[7] += ax[7] * bx[7];
+    }
+    let mut sum = ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += x * y;
+    }
+    sum
+}
+
 #[derive(Debug, Clone)]
 pub struct LinearLayer {
     pub in_dim: usize,
@@ -132,16 +157,167 @@ impl LinearLayer {
     }
 
     #[inline]
-    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+    pub fn forward_into(&self, x: &[f32], out: &mut [f32]) {
         debug_assert_eq!(x.len(), self.in_dim);
-        let mut out = vec![0.0f32; self.out_dim];
+        debug_assert_eq!(out.len(), self.out_dim);
+        let in_d = self.in_dim;
         for o in 0..self.out_dim {
-            let row = &self.weight[o * self.in_dim..(o + 1) * self.in_dim];
-            let mut acc = self.bias[o];
-            for i in 0..self.in_dim {
-                acc += row[i] * x[i];
+            let row = &self.weight[o * in_d..(o + 1) * in_d];
+            out[o] = self.bias[o] + dot_f32(row, x);
+        }
+    }
+
+    #[inline]
+    pub fn forward(&self, x: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; self.out_dim];
+        self.forward_into(x, &mut out);
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddingLayer {
+    pub num_embeddings: usize,
+    pub dim: usize,
+    pub weight: Vec<f32>,
+}
+
+impl EmbeddingLayer {
+    pub fn from_store(store: &WeightStore, prefix: &str) -> Result<Self> {
+        let w = store.get(&format!("{}.weight", prefix))?;
+        anyhow::ensure!(w.shape.len() == 2);
+        Ok(Self {
+            num_embeddings: w.shape[0],
+            dim: w.shape[1],
+            weight: w.data.clone(),
+        })
+    }
+
+    #[inline]
+    pub fn lookup(&self, idx: usize) -> &[f32] {
+        let i = idx.min(self.num_embeddings.saturating_sub(1));
+        &self.weight[i * self.dim..(i + 1) * self.dim]
+    }
+}
+
+/// Multi-Head Attention (both Self-Attention and Cross-Attention) matching PyTorch
+/// `q_proj`, `k_proj`, `v_proj`, `out_proj` (`nn.Linear`) within `< 1e-5`!
+#[derive(Debug, Clone)]
+pub struct MultiHeadAttnLayer {
+    pub d_model: usize,
+    pub n_heads: usize,
+    pub d_head: usize,
+    pub q_proj: LinearLayer,
+    pub k_proj: LinearLayer,
+    pub v_proj: LinearLayer,
+    pub out_proj: LinearLayer,
+}
+
+impl MultiHeadAttnLayer {
+    pub fn from_store(store: &WeightStore, prefix: &str, n_heads: usize) -> Result<Self> {
+        let q_proj = LinearLayer::from_store(store, &format!("{}.q_proj", prefix))?;
+        let k_proj = LinearLayer::from_store(store, &format!("{}.k_proj", prefix))?;
+        let v_proj = LinearLayer::from_store(store, &format!("{}.v_proj", prefix))?;
+        let out_proj = LinearLayer::from_store(store, &format!("{}.out_proj", prefix))?;
+        let d_model = q_proj.out_dim;
+        anyhow::ensure!(n_heads > 0 && d_model % n_heads == 0);
+        Ok(Self {
+            d_model,
+            n_heads,
+            d_head: d_model / n_heads,
+            q_proj,
+            k_proj,
+            v_proj,
+            out_proj,
+        })
+    }
+
+    /// Computes multi-head attention:
+    /// - `queries`: flat `[n_q, d_model]`
+    /// - `keys_vals`: flat `[n_kv, d_model]`
+    /// - `q_valid`: optional `[n_q]` mask (invalid queries skip work and output 0)
+    /// - `kv_valid`: optional `[n_kv]` mask (invalid keys masked to -inf)
+    /// Returns flat `[n_q, d_model]`.
+    pub fn forward(
+        &self,
+        queries: &[f32],
+        n_q: usize,
+        keys_vals: &[f32],
+        n_kv: usize,
+        q_valid: Option<&[bool]>,
+        kv_valid: Option<&[bool]>,
+    ) -> Vec<f32> {
+        let d = self.d_model;
+        let nh = self.n_heads;
+        let dh = self.d_head;
+        let scale = 1.0 / (dh as f32).sqrt();
+
+        let mut k_buf = vec![0.0f32; n_kv * d];
+        let mut v_buf = vec![0.0f32; n_kv * d];
+        for j in 0..n_kv {
+            if kv_valid.map_or(true, |m| m[j]) {
+                let kv_j = &keys_vals[j * d..(j + 1) * d];
+                self.k_proj.forward_into(kv_j, &mut k_buf[j * d..(j + 1) * d]);
+                self.v_proj.forward_into(kv_j, &mut v_buf[j * d..(j + 1) * d]);
             }
-            out[o] = acc;
+        }
+
+        let mut out = vec![0.0f32; n_q * d];
+        let mut q_i = vec![0.0f32; d];
+        let mut ctx_i = vec![0.0f32; d];
+        let mut scores = vec![0.0f32; n_kv];
+
+        for i in 0..n_q {
+            if q_valid.map_or(false, |m| !m[i]) {
+                continue;
+            }
+            self.q_proj.forward_into(&queries[i * d..(i + 1) * d], &mut q_i);
+            ctx_i.fill(0.0);
+
+            for h in 0..nh {
+                let hoff = h * dh;
+                let qh = &q_i[hoff..hoff + dh];
+                let mut max_s = f32::NEG_INFINITY;
+                for j in 0..n_kv {
+                    if kv_valid.map_or(true, |m| m[j]) {
+                        let kh = &k_buf[j * d + hoff..j * d + hoff + dh];
+                        let s = dot_f32(qh, kh) * scale;
+                        scores[j] = s;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                    } else {
+                        scores[j] = f32::NEG_INFINITY;
+                    }
+                }
+                if !max_s.is_finite() {
+                    continue;
+                }
+                let mut sum_w = 0.0f32;
+                for j in 0..n_kv {
+                    if kv_valid.map_or(true, |m| m[j]) {
+                        let e = (scores[j] - max_s).exp();
+                        scores[j] = e;
+                        sum_w += e;
+                    } else {
+                        scores[j] = 0.0;
+                    }
+                }
+                if sum_w > 0.0 {
+                    let inv = 1.0 / sum_w;
+                    let ch = &mut ctx_i[hoff..hoff + dh];
+                    for j in 0..n_kv {
+                        let w = scores[j] * inv;
+                        if w > 0.0 {
+                            let vh = &v_buf[j * d + hoff..j * d + hoff + dh];
+                            for t in 0..dh {
+                                ch[t] += w * vh[t];
+                            }
+                        }
+                    }
+                }
+            }
+            self.out_proj.forward_into(&ctx_i, &mut out[i * d..(i + 1) * d]);
         }
         out
     }
@@ -187,6 +363,7 @@ pub struct Conv2dLayer {
     pub k: usize,
     pub stride: usize,
     pub pad: usize,
+    pub dilation: usize,
     /// `[out_ch, in_ch, k, k]` (matches PyTorch `nn.Conv2d.weight`)
     pub weight: Vec<f32>,
     pub bias: Vec<f32>,
@@ -194,6 +371,16 @@ pub struct Conv2dLayer {
 
 impl Conv2dLayer {
     pub fn from_store(store: &WeightStore, prefix: &str, stride: usize, pad: usize) -> Result<Self> {
+        Self::from_store_dilated(store, prefix, stride, pad, 1)
+    }
+
+    pub fn from_store_dilated(
+        store: &WeightStore,
+        prefix: &str,
+        stride: usize,
+        pad: usize,
+        dilation: usize,
+    ) -> Result<Self> {
         let w = store.get(&format!("{}.weight", prefix))?;
         let b = store.get(&format!("{}.bias", prefix))?;
         anyhow::ensure!(w.shape.len() == 4 && w.shape[2] == w.shape[3]);
@@ -203,6 +390,7 @@ impl Conv2dLayer {
             k: w.shape[2],
             stride,
             pad,
+            dilation,
             weight: w.data.clone(),
             bias: b.data.clone(),
         })
@@ -210,13 +398,15 @@ impl Conv2dLayer {
 
     /// Input shape `[in_ch, h, w]`, output shape `[out_ch, out_h, out_w]`.
     pub fn forward(&self, x: &[f32], h: usize, w: usize) -> (Vec<f32>, usize, usize) {
-        let out_h = (h + 2 * self.pad - self.k) / self.stride + 1;
-        let out_w = (w + 2 * self.pad - self.k) / self.stride + 1;
+        let eff_k = self.dilation * (self.k - 1) + 1;
+        let out_h = (h + 2 * self.pad - eff_k) / self.stride + 1;
+        let out_w = (w + 2 * self.pad - eff_k) / self.stride + 1;
         let mut out = vec![0.0f32; self.out_ch * out_h * out_w];
 
         let k2 = self.k * self.k;
         let hw = h * w;
         let ohw = out_h * out_w;
+        let dil = self.dilation as isize;
 
         for oc in 0..self.out_ch {
             let bval = self.bias[oc];
@@ -230,14 +420,14 @@ impl Conv2dLayer {
                         let x_ic = &x[ic * hw..(ic + 1) * hw];
                         let w_ic = &w_oc[ic * k2..(ic + 1) * k2];
                         for ky in 0..self.k {
-                            let iy = iy_base + ky as isize;
+                            let iy = iy_base + (ky as isize) * dil;
                             if iy < 0 || iy >= h as isize {
                                 continue;
                             }
                             let row_off = (iy as usize) * w;
                             let krow_off = ky * self.k;
                             for kx in 0..self.k {
-                                let ix = ix_base + kx as isize;
+                                let ix = ix_base + (kx as isize) * dil;
                                 if ix < 0 || ix >= w as isize {
                                     continue;
                                 }
