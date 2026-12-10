@@ -407,6 +407,11 @@ pub struct PlayerState {
     pub finish_place: Option<u16>,
     /// Nation strength multiplier (used in FrontWars ruleset)
     pub nation_strength: f64,
+    /// Optional authoritative live-engine overrides (None in headless sim; set by front-live-client)
+    pub live_max_troops: Option<f64>,
+    pub live_troop_regen: Option<f64>,
+    pub live_spawn_immune: Option<bool>,
+    pub live_friendly_ids: HashSet<PlayerId>,
 }
 
 impl PlayerState {
@@ -447,6 +452,10 @@ impl PlayerState {
             death_tick: None,
             finish_place: None,
             nation_strength: 1.0,
+            live_max_troops: None,
+            live_troop_regen: None,
+            live_spawn_immune: None,
+            live_friendly_ids: HashSet::new(),
         }
     }
 

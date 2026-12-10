@@ -856,16 +856,17 @@ impl ScriptedBot {
             }
         }
 
-        // 4. Warship to protect trade lanes / raid enemy trade
+        // 4. Warship to protect trade lanes / raid enemy trade (must pass a WATER patrol tile!)
         let ws_cost = sim.unit_cost(pid, UnitType::Warship);
         if is_expert && ports >= 1 && warships < ports.min(3) && gold >= ws_cost {
-            if let Some(p_tile) = sim
+            let pref = sim.map.scaled_radius(10.0).round() as i32;
+            if let Some(w_tile) = sim
                 .structures
                 .iter()
-                .find(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
-                .map(|s| s.tile)
+                .filter(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
+                .find_map(|s| sim.map.find_warship_patrol_water_tile(s.tile, pref))
             {
-                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Warship, tile: p_tile }) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Warship, tile: w_tile }) {
                     return;
                 }
             }

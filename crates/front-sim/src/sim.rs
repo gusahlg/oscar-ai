@@ -126,6 +126,9 @@ impl GameSim {
         if a == b || a == 0 || b == 0 {
             return false;
         }
+        if (a as usize) < self.players.len() && self.players[a as usize].live_friendly_ids.contains(&b) {
+            return true;
+        }
         self.alliances
             .iter()
             .any(|al| (al.a == a && al.b == b) || (al.a == b && al.b == a))
@@ -148,6 +151,9 @@ impl GameSim {
     }
 
     pub fn max_troops(&self, pid: PlayerId) -> f64 {
+        if let Some(mt) = self.players[pid as usize].live_max_troops {
+            return mt;
+        }
         let cities = self.completed_city_levels(pid);
         rules::max_troops(
             self.config.ruleset,
@@ -362,6 +368,23 @@ impl GameSim {
         }
     }
 
+    /// Apply an incremental canonical live-engine tile update (owner + fallout bit) in O(1)!
+    pub fn apply_live_tile_delta(&mut self, tile: TileRef, new_owner: PlayerId, has_fallout: bool) {
+        let idx = tile as usize;
+        if idx >= self.tile_state.len() {
+            return;
+        }
+        self.set_tile_owner(tile, new_owner);
+        let cur_fallout = (self.tile_state[idx] & FALLOUT_BIT) != 0;
+        if has_fallout && !cur_fallout {
+            self.tile_state[idx] |= FALLOUT_BIT;
+            self.num_fallout_tiles += 1;
+        } else if !has_fallout && cur_fallout {
+            self.tile_state[idx] &= !FALLOUT_BIT;
+            self.num_fallout_tiles = self.num_fallout_tiles.saturating_sub(1);
+        }
+    }
+
     #[inline]
     fn update_border_status(&mut self, tile: TileRef) {
         let owner = self.owner(tile);
@@ -524,25 +547,23 @@ impl GameSim {
         if attacker == defender || !self.players[defender as usize].alive {
             return false;
         }
-        // Spawn immunity (50 ticks post spawn phase):
-        // FrontWars blocks all PvP/Bot attacks; OpenFront allows Humans to attack Bots (`isSpawnImmune(Bot) == false`)
-        if self.tick < self.start_tick + rules::SPAWN_IMMUNITY_TICKS {
-            match self.config.ruleset {
-                Ruleset::FrontWars => return false,
-                Ruleset::OpenFront => {
-                    if self.players[attacker as usize].player_type == PlayerType::Human
-                        && self.players[defender as usize].player_type != PlayerType::Bot
-                    {
-                        return false;
-                    }
-                }
-            }
-        }
-        if self.is_allied(attacker, defender) {
-            // In OpenFront, must explicitly break alliance first; in FrontWars, attacking breaks it
-            if self.config.ruleset == Ruleset::OpenFront {
+        // Live authoritative spawn-immunity check if populated by canonical engine
+        if let Some(immune) = self.players[defender as usize].live_spawn_immune {
+            if immune && self.players[attacker as usize].player_type == PlayerType::Human {
                 return false;
             }
+        } else if self.tick < self.start_tick + rules::SPAWN_IMMUNITY_TICKS {
+            // Spawn immunity (50 ticks post spawn phase):
+            // Both OpenFront & our FrontWars server allow Humans to attack Bots (`isSpawnImmune(Bot) == false`)
+            if self.players[attacker as usize].player_type == PlayerType::Human
+                && self.players[defender as usize].player_type != PlayerType::Bot
+            {
+                return false;
+            }
+        }
+        // Both OpenFrontIO and our FrontWars server require explicit `BreakAlliance` BEFORE attacking an ally!
+        if self.is_allied(attacker, defender) {
+            return false;
         }
         true
     }
@@ -775,18 +796,22 @@ impl GameSim {
             }
         };
 
-        let target_wcomp = self.map.adjacent_water_comp(landing);
-        if target_wcomp == 0 {
+        let (t_comps, t_cnt) = self.map.adjacent_water_comps(landing);
+        if t_cnt == 0 {
             return false;
         }
 
-        // Find closest owned shore tile on the SAME water connected component
+        // Find closest owned shore tile sharing ANY water connected component with `landing`
         let mut best_src: Option<(i64, TileRef)> = None;
         for &sh in &self.map.shore_tiles {
-            if self.owner(sh) == pid && self.map.adjacent_water_comp(sh) == target_wcomp {
-                let d2 = self.map.dist_sq(sh, landing);
-                if best_src.map_or(true, |(bd, _)| d2 < bd) {
-                    best_src = Some((d2, sh));
+            if self.owner(sh) == pid {
+                let (s_comps, s_cnt) = self.map.adjacent_water_comps(sh);
+                let shares = s_comps[..s_cnt].iter().any(|c| t_comps[..t_cnt].contains(c));
+                if shares {
+                    let d2 = self.map.dist_sq(sh, landing);
+                    if best_src.map_or(true, |(bd, _)| d2 < bd) {
+                        best_src = Some((d2, sh));
+                    }
                 }
             }
         }
@@ -885,19 +910,22 @@ impl GameSim {
         }
 
         if ut == UnitType::Warship {
-            // Requires at least one ready Port on matching water component; spawn on adjacent water tile!
-            let target_wcomp = if self.map.is_water(tile) {
-                self.map.water_comp[tile as usize]
-            } else {
-                self.map.adjacent_water_comp(tile)
-            };
+            // Exact OpenFrontIO PlayerImpl.warshipSpawn: `tile` MUST be water and share a water component
+            // with an active ready Port!
+            if !self.map.is_water(tile) {
+                return false;
+            }
+            let target_wcomp = self.map.water_comp[tile as usize];
+            if target_wcomp == 0 {
+                return false;
+            }
             let mut best_port: Option<(i64, TileRef)> = None;
             for s in &self.structures {
-                if s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port {
-                    let pw = self.map.adjacent_water_comp(s.tile);
-                    if target_wcomp != 0 && pw != 0 && pw != target_wcomp {
-                        continue;
-                    }
+                if s.is_ready()
+                    && s.owner == pid
+                    && s.unit_type == UnitType::Port
+                    && self.map.has_water_comp(s.tile, target_wcomp)
+                {
                     let d2 = self.map.dist_sq(s.tile, tile);
                     if best_port.map_or(true, |(bd, _)| d2 < bd) {
                         best_port = Some((d2, s.tile));
@@ -907,22 +935,15 @@ impl GameSim {
             let Some((_, port_tile)) = best_port else {
                 return false;
             };
-            // Spawn in water neighbor adjacent to port (never sit on land!)
+            // Spawn in water neighbor adjacent to port on the exact same water component
             let mut nbuf = [0u32; 4];
             let nn = self.map.neighbors4(port_tile, &mut nbuf);
             let spawn_water = nbuf[..nn]
                 .iter()
                 .copied()
-                .find(|&nb| self.map.is_water(nb))
-                .unwrap_or(port_tile);
-            let patrol = if self.map.is_water(tile)
-                && (self.map.water_comp[tile as usize] == self.map.water_comp[spawn_water as usize]
-                    || self.map.water_comp[spawn_water as usize] == 0)
-            {
-                tile
-            } else {
-                spawn_water
-            };
+                .find(|&nb| self.map.is_water(nb) && self.map.water_comp[nb as usize] == target_wcomp)
+                .unwrap_or(tile);
+            let patrol = tile;
             self.players[pid as usize].gold -= cost;
             *self.players[pid as usize].units_constructed.entry(ut).or_insert(0) += 1;
             *self.players[pid as usize].units_owned.entry(ut).or_insert(0) += 1;
@@ -2909,39 +2930,53 @@ impl GameSim {
         (touched as f32) / (bt.len() as f32)
     }
 
-    /// Sample up to `max_samples` tiles owned by `pid` quickly (stride scan) for structure placement.
+    /// Sample up to `max_samples` tiles owned by `pid` evenly across the ENTIRE owned bounding box
+    /// (never biased to the top-left corner!).
     pub fn sample_owned_tiles(&self, pid: PlayerId, max_samples: usize) -> Vec<TileRef> {
         let p = &self.players[pid as usize];
-        if p.num_tiles_owned == 0 {
+        if p.num_tiles_owned == 0 || max_samples == 0 {
             return Vec::new();
         }
         let min_x = p.min_x.min(self.map.width.saturating_sub(1));
         let max_x = p.max_x.min(self.map.width.saturating_sub(1));
         let min_y = p.min_y.min(self.map.height.saturating_sub(1));
         let max_y = p.max_y.min(self.map.height.saturating_sub(1));
-        let bw = (max_x.saturating_sub(min_x) + 1) as usize;
-        let bh = (max_y.saturating_sub(min_y) + 1) as usize;
+        if min_x > max_x || min_y > max_y {
+            return p.border_tiles.iter().copied().take(max_samples).collect();
+        }
+        let bw = (max_x - min_x + 1) as usize;
+        let bh = (max_y - min_y + 1) as usize;
         let box_area = (bw * bh).max(1);
-        let stride = ((box_area / (max_samples * 3).max(1)) as f64).sqrt().floor().max(1.0) as u32;
+        let stride = ((box_area as f64) / ((max_samples * 4).max(1) as f64))
+            .sqrt()
+            .floor()
+            .max(1.0) as u32;
 
-        let mut out = Vec::with_capacity(max_samples);
+        let mut all = Vec::with_capacity(max_samples * 4);
         let mut y = min_y;
-        while y <= max_y && out.len() < max_samples {
+        while y <= max_y {
             let mut x = min_x;
-            while x <= max_x && out.len() < max_samples {
+            while x <= max_x {
                 let tr = self.map.tile_ref(x, y);
                 if self.owner(tr) == pid {
-                    out.push(tr);
+                    all.push(tr);
                 }
-                x += stride;
+                x = x.saturating_add(stride);
             }
-            y += stride;
+            y = y.saturating_add(stride);
         }
-        // Fallback to border_tiles if bbox was very sparse
-        if out.is_empty() {
-            for &t in p.border_tiles.iter().take(max_samples) {
-                out.push(t);
-            }
+        if all.is_empty() {
+            let step = (p.border_tiles.len() / max_samples).max(1);
+            return p.border_tiles.iter().copied().step_by(step).take(max_samples).collect();
+        }
+        if all.len() <= max_samples {
+            return all;
+        }
+        // Evenly stride across the full empire sample
+        let mut out = Vec::with_capacity(max_samples);
+        let n = all.len();
+        for i in 0..max_samples {
+            out.push(all[(i * n) / max_samples]);
         }
         out
     }

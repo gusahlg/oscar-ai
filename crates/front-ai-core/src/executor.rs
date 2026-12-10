@@ -397,14 +397,19 @@ pub fn execute_strategy_decision_with_state(
                                         .map(|unit_id| GameAction::UpgradeStructure { unit_id })
                                 })
                         }
-                        10 => sim
-                            .structures
-                            .iter()
-                            .find(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
-                            .map(|s| GameAction::BuildUnit {
-                                unit_type: UnitType::Warship,
-                                tile: s.tile,
-                            }),
+                        10 => {
+                            // CRITICAL: OpenFrontIO `warshipSpawn(tile)` requires a WATER patrol tile
+                            // on the same water component as a ready Port (NOT the Port's land tile!).
+                            let pref = sim.map.scaled_radius(10.0).round() as i32;
+                            sim.structures
+                                .iter()
+                                .filter(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
+                                .find_map(|s| sim.map.find_warship_patrol_water_tile(s.tile, pref))
+                                .map(|water_tile| GameAction::BuildUnit {
+                                    unit_type: UnitType::Warship,
+                                    tile: water_tile,
+                                })
+                        }
                         11 => find_best_sam_upgrade(sim, pid)
                             .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
                         _ => None,
@@ -568,16 +573,17 @@ pub fn execute_strategy_decision_with_state(
 }
 
 fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) -> Option<u32> {
-    // Filter by target AND shared water component FIRST (guarantees small coastlines are NEVER missed!),
+    // Filter by target AND ANY shared water component FIRST (handles narrow isthmuses cleanly!),
     // then score up to 64 evenly sampled valid landing tiles by proximity, no DefensePost, Plains, and local land!
-    let my_wcomps: std::collections::HashSet<u16> = sim
-        .map
-        .shore_tiles
-        .iter()
-        .filter(|&&sh| sim.owner(sh) == pid)
-        .map(|&sh| sim.map.adjacent_water_comp(sh))
-        .filter(|&c| c != 0)
-        .collect();
+    let mut my_wcomps: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    for &sh in &sim.map.shore_tiles {
+        if sim.owner(sh) == pid {
+            let (wcs, cnt) = sim.map.adjacent_water_comps(sh);
+            for &wc in &wcs[..cnt] {
+                my_wcomps.insert(wc);
+            }
+        }
+    }
     if my_wcomps.is_empty() {
         return None;
     }
@@ -586,7 +592,13 @@ fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) 
         .shore_tiles
         .iter()
         .copied()
-        .filter(|&sh| sim.owner(sh) == target && my_wcomps.contains(&sim.map.adjacent_water_comp(sh)))
+        .filter(|&sh| {
+            if sim.owner(sh) != target {
+                return false;
+            }
+            let (wcs, cnt) = sim.map.adjacent_water_comps(sh);
+            wcs[..cnt].iter().any(|wc| my_wcomps.contains(wc))
+        })
         .collect();
     if valid_shores.is_empty() {
         return None;
@@ -823,14 +835,33 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
                 best_atom = Some((sc, 1 + slot));
             }
         }
-        // FFA Diplomacy: ally up to 2 bordering non-traitors in 5-6p FFA (1 in 3-4p FFA) -> safe flanks + 4x ALLY TRAIN GOLD!
-        let max_allies = if alive_non_bots >= 5 { 2 } else if alive_non_bots >= 3 { 1 } else { 0 };
+        // FFA Diplomacy: NEVER box yourself in!
+        // In crowded Nation lobbies (>8 non-bots), cap at 1 strong strategic ally (NEVER ally weak edible neighbors!);
+        // in 5-6p peer FFA, allow up to 2 allies; in 3-4p FFA, at most 1!
+        let max_allies = if alive_non_bots > 10 {
+            1
+        } else if alive_non_bots >= 5 {
+            2
+        } else if alive_non_bots >= 3 {
+            1
+        } else {
+            0
+        };
+        let is_nation = e[2] > 0.5;
+        let has_other_hostile_border = (0..MAX_ENTITIES).any(|s2| {
+            obs.entity_valid[s2]
+                && s2 != slot
+                && obs.entities[s2][4] > 0.5
+                && obs.entities[s2][5] < 0.5
+        });
         if obs.special_mask[1 + MAX_ENTITIES * 3 + slot]
             && max_allies > 0
             && !is_bot
             && !is_traitor
-            && my_share < 0.42
+            && my_share < 0.40
             && active_allies < max_allies
+            && (has_other_hostile_border || obs.mil_mask[1])
+            && (!is_nation || (q_share as f64) >= my_share * 0.85)
             && (has_req || (is_border && sim.tick > sim.start_tick + 120))
         {
             let sc = q_share * 5.0 + if has_req { 3.0 } else { 0.0 } + if is_border { 2.0 } else { 0.0 };
@@ -838,12 +869,24 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
                 best_ally = Some((sc, 1 + MAX_ENTITIES * 3 + slot));
             }
         }
-        // Break alliance cleanly ONLY when last 2 players remain or ready to sweep victory (> 52% land & 2x stronger)
+        // Break alliance cleanly when:
+        // (1) Last 2 players remain, OR
+        // (2) Ready to sweep victory (>48% land & 1.6x stronger), OR
+        // (3) BOXED IN behind allies (no TN border & no non-allied land neighbor & troops >= 55% cap!)
+        let boxed_in_by_allies = is_border
+            && !obs.mil_mask[1]
+            && !has_other_hostile_border
+            && troop_ratio > 0.55;
         if obs.special_mask[1 + MAX_ENTITIES * 4 + slot]
             && is_allied
-            && (alive_non_bots <= 2 || (my_share > 0.52 && sim.players[eid as usize].troops < troops * 0.50))
+            && (alive_non_bots <= 2
+                || (my_share > 0.48 && sim.players[eid as usize].troops < troops * 0.62)
+                || boxed_in_by_allies)
         {
-            best_betray = Some((1.0, 1 + MAX_ENTITIES * 4 + slot));
+            let b_sc = (10.0 - sim.players[eid as usize].troops / troops.max(1.0)) as f32;
+            if best_betray.map_or(true, |(bs, _)| b_sc > bs) {
+                best_betray = Some((b_sc, 1 + MAX_ENTITIES * 4 + slot));
+            }
         }
     }
 

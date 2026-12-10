@@ -74,6 +74,67 @@ pub struct GameMap {
 }
 
 impl GameMap {
+    /// Load a real OpenFrontIO or FrontWars map directory with NATIVE 1:1 coordinate physics
+    /// (`ref_width = dims.width, ref_height = dims.height`, `linear_scale = 1.0`, `area_scale = 1.0`).
+    /// Matches live `@openfront/engine`, which applies unscaled pixel constants (`structureMinDist = 15`,
+    /// `samRange = 70`, `maxTroops(numTilesOwned)`) directly to whichever variant (`map` or `map4x`) is active!
+    pub fn load_from_dir_native(dir: &Path, variant: &str) -> Result<Self> {
+        let manifest_path = dir.join("manifest.json");
+        let manifest_str = fs::read_to_string(&manifest_path)
+            .with_context(|| format!("Failed to read {}", manifest_path.display()))?;
+        let manifest: MapManifest = serde_json::from_str(&manifest_str)
+            .with_context(|| format!("Failed to parse {}", manifest_path.display()))?;
+
+        let (bin_name, dims) = match variant {
+            "map16x" if manifest.map16x.is_some() => ("map16x.bin", manifest.map16x.as_ref().unwrap()),
+            "map4x" if manifest.map4x.is_some() => ("map4x.bin", manifest.map4x.as_ref().unwrap()),
+            "mini_map" if manifest.mini_map.is_some() => ("mini_map.bin", manifest.mini_map.as_ref().unwrap()),
+            _ => ("map.bin", &manifest.map),
+        };
+
+        let bin_path = dir.join(bin_name);
+        let raw = fs::read(&bin_path)
+            .with_context(|| format!("Failed to read {}", bin_path.display()))?;
+        let expected_len = (dims.width as usize) * (dims.height as usize);
+        anyhow::ensure!(
+            raw.len() == expected_len,
+            "Map {} length mismatch: got {}, expected {} ({}x{})",
+            bin_path.display(),
+            raw.len(),
+            expected_len,
+            dims.width,
+            dims.height
+        );
+
+        let base_scale_x = (dims.width as f64) / (manifest.map.width.max(1) as f64);
+        let base_scale_y = (dims.height as f64) / (manifest.map.height.max(1) as f64);
+        let nations: Vec<NationSpawn> = manifest
+            .nations
+            .iter()
+            .filter_map(|n| {
+                let [cx, cy] = n.coordinates?;
+                let sx = ((cx as f64) * base_scale_x).floor() as u32;
+                let sy = ((cy as f64) * base_scale_y).floor() as u32;
+                Some(NationSpawn {
+                    name: n.name.clone(),
+                    x: sx.min(dims.width.saturating_sub(1)),
+                    y: sy.min(dims.height.saturating_sub(1)),
+                    strength: n.strength,
+                })
+            })
+            .collect();
+
+        Ok(Self::from_raw(
+            manifest.name.clone(),
+            dims.width,
+            dims.height,
+            dims.width,
+            dims.height,
+            raw,
+            nations,
+        ))
+    }
+
     /// Load a real OpenFrontIO or FrontWars map directory.
     /// `variant`: `"map"`, `"mini_map"`, `"map4x"`, or `"map16x"` (falls back to `"map"` if missing).
     /// `max_dim`: if `Some(m)` and `max(w, h) > m`, downsamples cleanly while preserving `linear_scale`
@@ -550,6 +611,88 @@ impl GameMap {
             }
         }
         0
+    }
+
+    /// All unique non-zero adjacent water component IDs for a shore tile (handles narrow isthmuses cleanly!).
+    pub fn adjacent_water_comps(&self, tile: TileRef) -> ([u16; 4], usize) {
+        let mut buf = [0u32; 4];
+        let n = self.neighbors4(tile, &mut buf);
+        let mut comps = [0u16; 4];
+        let mut count = 0usize;
+        for &nb in &buf[..n] {
+            let c = self.water_comp[nb as usize];
+            if c != 0 && !comps[..count].contains(&c) {
+                comps[count] = c;
+                count += 1;
+            }
+        }
+        (comps, count)
+    }
+
+    /// Returns true if `tile` (land or water) touches or sits on water component `comp`.
+    pub fn has_water_comp(&self, tile: TileRef, comp: u16) -> bool {
+        if comp == 0 || !self.is_valid(tile) {
+            return false;
+        }
+        if self.water_comp[tile as usize] == comp {
+            return true;
+        }
+        let (comps, cnt) = self.adjacent_water_comps(tile);
+        comps[..cnt].contains(&comp)
+    }
+
+    /// Find an open WATER tile (`is_water(t)`) on the same water component as `port_tile`
+    /// for spawning/patrolling a Warship (required by OpenFrontIO `PlayerImpl.warshipSpawn`!).
+    pub fn find_warship_patrol_water_tile(&self, port_tile: TileRef, preferred_dist: i32) -> Option<TileRef> {
+        let (p_comps, p_cnt) = self.adjacent_water_comps(port_tile);
+        if p_cnt == 0 {
+            return None;
+        }
+        let (px, py) = self.coords(port_tile);
+        let target_d = preferred_dist.max(1);
+
+        // Search outward rings around preferred_dist first so the warship patrols offshore,
+        // then fall back to immediately adjacent water tiles.
+        let mut best: Option<(i32, TileRef)> = None;
+        let max_r = (target_d + 6).min(24);
+        let step = if max_r > 12 { 2 } else { 1 };
+        for dy in (-max_r..=max_r).step_by(step) {
+            let ny = py as i32 + dy;
+            if ny < 0 || ny >= self.height as i32 {
+                continue;
+            }
+            for dx in (-max_r..=max_r).step_by(step) {
+                let nx = px as i32 + dx;
+                if nx < 0 || nx >= self.width as i32 {
+                    continue;
+                }
+                let tr = self.tile_ref(nx as u32, ny as u32);
+                if !self.is_water(tr) {
+                    continue;
+                }
+                let wc = self.water_comp[tr as usize];
+                if !p_comps[..p_cnt].contains(&wc) {
+                    continue;
+                }
+                let manh = dx.abs() + dy.abs();
+                let err = (manh - target_d).abs();
+                if best.map_or(true, |(be, _)| err < be) {
+                    best = Some((err, tr));
+                }
+            }
+        }
+        if let Some((_, wt)) = best {
+            return Some(wt);
+        }
+
+        let mut buf = [0u32; 4];
+        let n = self.neighbors4(port_tile, &mut buf);
+        for &nb in &buf[..n] {
+            if self.is_water(nb) {
+                return Some(nb);
+            }
+        }
+        None
     }
 
     /// Scale a full-map linear distance (e.g., defensePostRange=30) into this map's coordinates.

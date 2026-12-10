@@ -203,7 +203,9 @@ pub fn extract_strategy_obs_with_state(
     let max_t = sim.max_troops(pid).max(1.0);
     let troops = p.troops;
     let troop_ratio = troops / max_t;
-    let regen = rules::troop_increase_rate(sim.config.ruleset, sim.config.difficulty, p, max_t);
+    let regen = p
+        .live_troop_regen
+        .unwrap_or_else(|| rules::troop_increase_rate(sim.config.ruleset, sim.config.difficulty, p, max_t));
     let land_share = (p.num_tiles_owned as f64) / non_fallout;
     let tile_weight = 1.0 / sim.map.area_scale;
     let virtual_tiles = (p.num_tiles_owned as f64) * tile_weight;
@@ -332,8 +334,7 @@ pub fn extract_strategy_obs_with_state(
         .filter(|n| n.alive && n.owner != pid && sim.owner(n.dst_tile) == pid)
         .count();
 
-    // Fast single-pass shore & water-component scan (computes has_shore, has_port_shore, my_wcomps,
-    // AND exact reachable shore owners in O(shore_tiles) instead of 16x nested scans!)
+    // Fast single-pass shore & water-component scan (checks ALL adjacent water components!)
     let active_boats = sim.boats.iter().filter(|b| b.alive && b.owner == pid).count();
     let mut has_shore = false;
     let mut has_port_shore = false;
@@ -344,8 +345,8 @@ pub fn extract_strategy_obs_with_state(
             if sim.config.ruleset != Ruleset::FrontWars || sim.map.is_ocean_shore(sh) {
                 has_port_shore = true;
             }
-            let wc = sim.map.adjacent_water_comp(sh);
-            if wc != 0 {
+            let (wcs, wcnt) = sim.map.adjacent_water_comps(sh);
+            for &wc in &wcs[..wcnt] {
                 my_wcomps.insert(wc);
             }
         }
@@ -355,8 +356,8 @@ pub fn extract_strategy_obs_with_state(
         for &sh in &sim.map.shore_tiles {
             let ow = sim.owner(sh);
             if ow != pid && !reachable_shore_owners.contains(&ow) {
-                let wc = sim.map.adjacent_water_comp(sh);
-                if my_wcomps.contains(&wc) {
+                let (wcs, wcnt) = sim.map.adjacent_water_comps(sh);
+                if wcs[..wcnt].iter().any(|wc| my_wcomps.contains(wc)) {
                     reachable_shore_owners.insert(ow);
                 }
             }
@@ -435,7 +436,7 @@ pub fn extract_strategy_obs_with_state(
     } else {
         0.0
     };
-    g[44] = if sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS {
+    g[44] = if p.live_spawn_immune.unwrap_or(sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS) {
         1.0
     } else {
         0.0
@@ -444,8 +445,8 @@ pub fn extract_strategy_obs_with_state(
     g[46] = (my_rank / (alive_non_bots.len().max(1) as f64)) as f32;
     g[47] = ((p.num_tiles_owned as f64 - rank1_tiles) / non_fallout) as f32;
     g[48] = ((p.num_tiles_owned as f64 - rank2_tiles) / non_fallout) as f32;
-    g[49] = (alive_non_bots.len() as f32) / 16.0;
-    g[50] = (alive_bots as f32) / 24.0;
+    g[49] = ((alive_non_bots.len() as f32) / 16.0).min(1.5);
+    g[50] = ((alive_bots as f32) / 24.0).min(1.5);
     g[51] = (active_allies as f32) / 3.0;
     g[52] = (incoming_reqs.len() as f32) / 3.0;
     g[53] = if sim.config.ruleset == Ruleset::FrontWars {
@@ -488,54 +489,97 @@ pub fn extract_strategy_obs_with_state(
     g[71] = ((ready_sam_shots as f32) / 5.0).min(3.0);
 
     // =========================================================================
-    // Select Top-16 Entities with GUARANTEED inclusion of incoming threats & alliance requests!
+    // Select Top-16 Entities with GUARANTEED quotas for incoming attackers,
+    // NON-ALLIED bordering targets (so allies/requests never starve attack slots!),
+    // global leaders, and active allies/requests!
     // =========================================================================
     let (my_cx, my_cy) = p.centroid();
     let map_diag = ((sim.map.width as f64).powi(2) + (sim.map.height as f64).powi(2))
         .sqrt()
         .max(1.0);
 
-    let mut scored_entities: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_attackers: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_hostile_border: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_allies_reqs: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_others: Vec<(f64, PlayerId)> = Vec::new();
+
     for q in sim.players.iter().skip(1) {
         if !q.alive || q.id == pid {
             continue;
         }
-        let mut prio = 0.0;
-        if let Some(&inc) = incoming.get(&q.id) {
-            prio += 1000.0 + inc / troops.max(100.0) * 100.0;
-        }
-        if incoming_reqs.contains(&q.id) {
-            prio += 800.0;
-        }
-        if let Some(&sb) = nbrs.get(&q.id) {
-            prio += 400.0 + (sb as f64).ln_1p() * 15.0;
-            if q.player_type != PlayerType::Bot {
-                prio += 80.0;
-            }
-            if q.is_traitor(sim.tick) {
-                prio += 120.0;
-            }
-        }
-        if sim.is_allied(pid, q.id) {
-            prio += 350.0;
-        }
         let q_share = (q.num_tiles_owned as f64) / non_fallout;
-        prio += q_share * 300.0;
-        if q.id == rank1_id {
-            prio += 200.0;
-        }
         let (qx, qy) = q.centroid();
         let dist = ((qx - my_cx).powi(2) + (qy - my_cy).powi(2)).sqrt() / map_diag;
-        prio -= dist * 40.0;
-        scored_entities.push((prio, q.id));
+        let is_allied = sim.is_allied(pid, q.id);
+
+        if let Some(&inc) = incoming.get(&q.id) {
+            q_attackers.push((1000.0 + inc / troops.max(100.0) * 100.0, q.id));
+            continue;
+        }
+        if let Some(&sb) = nbrs.get(&q.id) {
+            if !is_allied {
+                // Balance big shared border / threat AND juicy weak edible targets!
+                let edible_bonus = if q.troops < troops * 0.75 { 140.0 } else { 0.0 };
+                let sc = 400.0
+                    + (sb as f64).ln_1p() * 18.0
+                    + edible_bonus
+                    + q_share * 220.0
+                    + if q.player_type == PlayerType::Human { 90.0 } else if q.player_type == PlayerType::Nation { 40.0 } else { 20.0 }
+                    + if q.is_traitor(sim.tick) { 120.0 } else { 0.0 }
+                    + if q.id == rank1_id { 150.0 } else { 0.0 };
+                q_hostile_border.push((sc, q.id));
+                continue;
+            }
+        }
+        if is_allied || incoming_reqs.contains(&q.id) {
+            let sc = (if is_allied { 450.0 } else { 350.0 })
+                + if nbrs.contains_key(&q.id) { 150.0 } else { 0.0 }
+                + q_share * 200.0
+                - dist * 30.0;
+            q_allies_reqs.push((sc, q.id));
+            continue;
+        }
+        let sc = q_share * 350.0
+            + if q.id == rank1_id { 250.0 } else { 0.0 }
+            + if q.player_type == PlayerType::Human { 60.0 } else { 0.0 }
+            + if reachable_shore_owners.contains(&q.id) { 35.0 } else { 0.0 }
+            - dist * 50.0;
+        q_others.push((sc, q.id));
     }
-    scored_entities.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    q_attackers.sort_by(|a, b| b.0.total_cmp(&a.0));
+    q_hostile_border.sort_by(|a, b| b.0.total_cmp(&a.0));
+    q_allies_reqs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    q_others.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut selected_ids: Vec<PlayerId> = Vec::with_capacity(MAX_ENTITIES);
+    let mut push_unique = |list: &[(f64, PlayerId)], limit: usize| {
+        let mut added = 0usize;
+        for &(_, eid) in list {
+            if selected_ids.len() >= MAX_ENTITIES || added >= limit {
+                break;
+            }
+            if !selected_ids.contains(&eid) {
+                selected_ids.push(eid);
+                added += 1;
+            }
+        }
+    };
+    // Priority quotas: 1) Active attackers, 2) Up to 8 non-allied bordering targets,
+    // 3) Up to 4 allies/requests, 4) Top global rivals (rank1+), 5) Fill any leftovers!
+    push_unique(&q_attackers, 4);
+    push_unique(&q_hostile_border, 8);
+    push_unique(&q_allies_reqs, 4);
+    push_unique(&q_others, 4);
+    push_unique(&q_hostile_border, MAX_ENTITIES);
+    push_unique(&q_allies_reqs, MAX_ENTITIES);
+    push_unique(&q_others, MAX_ENTITIES);
 
     let mut entities = [[0.0f32; ENTITY_DIM]; MAX_ENTITIES];
     let mut entity_ids = [0u16; MAX_ENTITIES];
     let mut entity_valid = [false; MAX_ENTITIES];
 
-    for (slot, &(_, eid)) in scored_entities.iter().take(MAX_ENTITIES).enumerate() {
+    for (slot, &eid) in selected_ids.iter().take(MAX_ENTITIES).enumerate() {
         let q = &sim.players[eid as usize];
         entity_ids[slot] = eid;
         entity_valid[slot] = true;
@@ -693,6 +737,18 @@ pub fn extract_strategy_obs_with_state(
         let cy = (((y as usize) * mg) / h).min(mg - 1);
         let ci = cy * mg + cx;
         map_grid[7 * mgg + ci] = (map_grid[7 * mgg + ci] + 0.15).min(1.5);
+        // Ensure small initial spawns (e.g. 52 pixels on 2000x2000 Normal maps!) never vanish between stride samples!
+        if map_grid[0 * mgg + ci] < 0.05 {
+            map_grid[0 * mgg + ci] = 0.05;
+        }
+    }
+    if p.num_tiles_owned > 0 {
+        let cx = (((my_cx as usize) * mg) / w.max(1)).min(mg - 1);
+        let cy = (((my_cy as usize) * mg) / h.max(1)).min(mg - 1);
+        let ci = cy * mg + cx;
+        if map_grid[0 * mgg + ci] < 0.08 {
+            map_grid[0 * mgg + ci] = 0.08;
+        }
     }
 
     // =========================================================================
@@ -713,9 +769,13 @@ pub fn extract_strategy_obs_with_state(
             continue;
         }
         let eid = entity_ids[slot];
+        let q = &sim.players[eid as usize];
         let allied = sim.is_allied(pid, eid);
-        let can_hit =
-            has_troops && !in_spawn_imm && (!allied || sim.config.ruleset == Ruleset::FrontWars);
+        let target_immune = q
+            .live_spawn_immune
+            .unwrap_or(in_spawn_imm && q.player_type != PlayerType::Bot);
+        // NEVER permit direct attacks on allies — must emit BreakAlliance first (exact OpenFrontIO parity!)
+        let can_hit = has_troops && !target_immune && !allied;
         if can_hit && nbrs.contains_key(&eid) {
             mil_mask[2 + slot] = true; // Land Attack
             mil_mask[2 + MAX_ENTITIES + slot] = true; // Encircle / Flank Attack
@@ -870,10 +930,16 @@ pub fn extract_strategy_obs_with_state(
                     econ_mask[9] = true;
                 }
             }
-            // Action 10: Build Warship
+            // Action 10: Build Warship (requires ready Port with accessible water tile!)
             if gold >= sim.unit_cost(pid, UnitType::Warship)
                 && p.owned_count(UnitType::Warship) < 4
                 && has_ready_port
+                && sim.structures.iter().any(|s| {
+                    s.is_ready()
+                        && s.owner == pid
+                        && s.unit_type == UnitType::Port
+                        && sim.map.adjacent_water_comps(s.tile).1 > 0
+                })
             {
                 econ_mask[10] = true;
             }
