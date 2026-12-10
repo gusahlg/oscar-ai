@@ -7,8 +7,8 @@ use front_ai_core::{
     START_MAP_CH,
 };
 use front_sim::{
-    GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType, Ruleset, ScriptedBot,
-    SimConfig, UnitType,
+    Difficulty, GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType, Ruleset,
+    ScriptedBot, SimConfig, UnitType,
 };
 use numpy::{
     PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
@@ -128,6 +128,8 @@ struct EpisodeTelemetry {
     buff_wins: u64,
     league_eps: u64,
     league_wins: u64,
+    crowded_eps: u64,
+    crowded_wins: u64,
 }
 
 impl EpisodeTelemetry {
@@ -150,6 +152,8 @@ impl EpisodeTelemetry {
         self.buff_wins += other.buff_wins;
         self.league_eps += other.league_eps;
         self.league_wins += other.league_wins;
+        self.crowded_eps += other.crowded_eps;
+        self.crowded_wins += other.crowded_wins;
     }
 }
 
@@ -159,6 +163,7 @@ enum LobbyFamily {
     ExpertUnbuffed,
     ExpertBuffed,
     LeagueMixed,
+    CrowdedNations,
 }
 
 enum OpponentController {
@@ -378,15 +383,17 @@ impl SingleEnv {
                     }
                 });
 
-            // Aligned win-rate terminal utility: +2.0 for ANY win (conquest or timeout),
-            // plus a tiny +0.10 tiebreaker for early conquest so 90% safe play ALWAYS beats 70% rush!
+            // Decisive Conquest Utility: TRUE CONQUEST (hitting 72%/80% win threshold) pays +2.40..+2.75,
+            // whereas passively stalling to a timeout #1 pays only +1.00 — driving aggressive continental
+            // & amphibious closing instead of hovering at 68%!
             if won {
-                reward += 2.0;
                 if conquest {
                     let speed = 1.0
                         - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32)
                             .clamp(0.0, 1.0);
-                    reward += 0.05 + 0.05 * speed;
+                    reward += 2.40 + 0.35 * speed;
+                } else {
+                    reward += 1.00;
                 }
             }
 
@@ -428,6 +435,12 @@ impl SingleEnv {
                     self.telemetry.league_eps += 1;
                     if won {
                         self.telemetry.league_wins += 1;
+                    }
+                }
+                LobbyFamily::CrowdedNations => {
+                    self.telemetry.crowded_eps += 1;
+                    if won {
+                        self.telemetry.crowded_wins += 1;
                     }
                 }
             }
@@ -516,33 +529,45 @@ fn build_episode(
     };
 
     // Sample EXPLICIT benchmark-matching lobby family first (ZERO league dilution inside pure suites!)
+    // Includes realistic `CrowdedNations` (16-32 Nations + 14-22 Bots across Easy/Medium/Hard/Impossible)
+    // matching real `@openfront/engine` multiplayer/singleplayer games!
     let (lobby_family, ep_buff, league_slot_prob) = if !randomize_buff {
-        // Exact evaluation mode
-        let fam = if curriculum_tier == 1 {
+        // Exact evaluation mode:
+        // tier 1 = GoodHuman, tier 2 = Expert, tier 3 = Buffed Expert, tier 4 = CrowdedNations (real-server Hard/Impossible!)
+        let fam = if curriculum_tier == 4 {
+            LobbyFamily::CrowdedNations
+        } else if curriculum_tier == 1 {
             LobbyFamily::GoodHuman
         } else if curriculum_tier >= 3 && opponent_buff > 1.0 {
             LobbyFamily::ExpertBuffed
         } else {
             LobbyFamily::ExpertUnbuffed
         };
-        let b = if curriculum_tier >= 3 && opponent_buff > 1.0 {
+        let b = if curriculum_tier == 3 && opponent_buff > 1.0 {
             opponent_buff
         } else {
             1.0
         };
         (fam, b, 0.0)
     } else if curriculum_tier < 2 {
-        (LobbyFamily::GoodHuman, 1.0, 0.0)
+        if rng.gen_bool(0.35) {
+            (LobbyFamily::CrowdedNations, 1.0, 0.0)
+        } else {
+            (LobbyFamily::GoodHuman, 1.0, 0.0)
+        }
     } else {
         let r = rng.gen_range(0..100);
-        if r < 30 {
-            // 30% PURE GoodHuman lobbies (0% league -> true 5-GoodHuman Atom-Bomb gauntlet!)
+        if r < 32 {
+            // 32% REAL-SERVER CROWDED NATIONS + BOTS lobbies (16-32 Nations + 14-22 Bots + 0-2 Experts!)
+            (LobbyFamily::CrowdedNations, 1.0, 0.0)
+        } else if r < 52 {
+            // 20% PURE GoodHuman lobbies
             (LobbyFamily::GoodHuman, 1.0, 0.0)
-        } else if r < 58 {
-            // 28% PURE Unbuffed All-5-Expert lobbies
+        } else if r < 72 {
+            // 20% PURE Unbuffed All-5-Expert lobbies
             (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
-        } else if r < 82 {
-            // 24% PURE Buffed All-5-Expert lobbies with explicit mass at 1.15x and 1.20x!
+        } else if r < 90 {
+            // 18% PURE Buffed All-5-Expert lobbies with explicit mass at 1.15x and 1.20x!
             if curriculum_tier >= 3 && opponent_buff > 1.0 {
                 let b_roll = rng.gen_range(0..10);
                 let b = if b_roll < 3 && opponent_buff >= 1.15 {
@@ -557,7 +582,7 @@ fn build_episode(
                 (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
             }
         } else if !league_nets.is_empty() {
-            // 18% League Self-Play / Mixed Elite lobbies (50% League clones, mild buff!)
+            // 10% League Self-Play / Mixed Elite lobbies
             let b = if curriculum_tier >= 3 && opponent_buff > 1.0 {
                 rng.gen_range(1.0..=opponent_buff)
             } else {
@@ -568,6 +593,26 @@ fn build_episode(
             (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
         }
     };
+
+    // For CrowdedNations, sample realistic server difficulties (weighted toward Medium/Hard/Impossible!)
+    if lobby_family == LobbyFamily::CrowdedNations {
+        cfg.difficulty = if !randomize_buff {
+            if opponent_buff >= 1.2 {
+                Difficulty::Impossible
+            } else if opponent_buff >= 1.05 {
+                Difficulty::Hard
+            } else {
+                Difficulty::Hard
+            }
+        } else {
+            match rng.gen_range(0..10) {
+                0..=1 => Difficulty::Easy,
+                2..=4 => Difficulty::Medium,
+                5..=7 => Difficulty::Hard,
+                _ => Difficulty::Impossible,
+            }
+        };
+    }
 
     // Disable alliances in 25% of Expert training games so the agent never leans on diplomatic peace cheese
     if randomize_buff
@@ -580,7 +625,7 @@ fn build_episode(
         cfg.disable_alliances = true;
     }
 
-    let mut sim = GameSim::new(map, cfg);
+    let mut sim = GameSim::new(map.clone(), cfg);
     let agent_id = sim.add_player("FrontAI", PlayerType::Human, PlayerBuffs::default());
 
     let mut opponents = Vec::new();
@@ -588,6 +633,94 @@ fn build_episode(
     for i in (1..experts.len()).rev() {
         let j = rng.gen_range(0..=i);
         experts.swap(i, j);
+    }
+
+    if lobby_family == LobbyFamily::CrowdedNations {
+        // Real-server crowded lobby: 16-32 Nations (with real map manifest coords when present!)
+        // + 14-22 Bots + 0-2 Human Experts (representing human friends in the lobby!)
+        let num_nations = if !randomize_buff {
+            24usize.min(map.nations.len().max(18))
+        } else {
+            rng.gen_range(16..=32)
+        };
+        let extra_human_rivals = if !randomize_buff {
+            0usize
+        } else {
+            rng.gen_range(0..=2)
+        };
+        let crowded_bots = if !randomize_buff {
+            num_bots.max(16)
+        } else {
+            rng.gen_range(14..=22)
+        };
+
+        let mut nation_spawn_coords: Vec<(PlayerId, Option<u32>)> = Vec::new();
+        for i in 0..num_nations {
+            let (n_name, coord_tile, strength) = if i < map.nations.len() {
+                let mn = &map.nations[i];
+                let t = map.tile_ref(mn.x.min(map.width - 1), mn.y.min(map.height - 1));
+                (mn.name.clone(), Some(t), mn.strength)
+            } else {
+                (format!("Nation_{}", i), None, 1.0)
+            };
+            let pid = sim.add_player(n_name, PlayerType::Nation, PlayerBuffs::default());
+            sim.players[pid as usize].nation_strength = strength;
+            // Faster Nation cadence on Hard/Impossible matching real OpenFrontIO NationExecution!
+            let mut nbot = ScriptedBot::new(pid, OpponentStyle::Nation, rng);
+            nbot.cadence = match sim.config.difficulty {
+                Difficulty::Easy => rng.gen_range(40..=60),
+                Difficulty::Medium => rng.gen_range(30..=45),
+                Difficulty::Hard => rng.gen_range(20..=34),
+                Difficulty::Impossible => rng.gen_range(14..=26),
+            };
+            nbot.offset = rng.gen_range(0..nbot.cadence.max(1));
+            opponents.push(OpponentController::Scripted(nbot));
+            nation_spawn_coords.push((pid, coord_tile));
+        }
+
+        for i in 0..extra_human_rivals {
+            let pid = sim.add_player(format!("Friend_{}", i), PlayerType::Human, PlayerBuffs::default());
+            let st = if rng.gen_bool(0.5) {
+                OpponentStyle::GoodHuman
+            } else {
+                experts[i % experts.len()]
+            };
+            opponents.push(OpponentController::Scripted(ScriptedBot::new(pid, st, rng)));
+        }
+
+        for i in 0..crowded_bots {
+            let pid = sim.add_player(format!("Bot_{}", i), PlayerType::Bot, PlayerBuffs::default());
+            opponents.push(OpponentController::Scripted(ScriptedBot::new(
+                pid,
+                OpponentStyle::Bot,
+                rng,
+            )));
+        }
+
+        // Spawn ~half of manifest Nations BEFORE agent spawns (matching real spawn phase!), then agent, then rest!
+        let pre_n = nation_spawn_coords.len() / 2;
+        for (idx, &(pid, coord_opt)) in nation_spawn_coords.iter().enumerate() {
+            if idx == pre_n {
+                spawn_agent(&mut sim, agent_id, start_net);
+            }
+            let spawned = coord_opt.map_or(false, |t| sim.spawn_player_at(pid, t));
+            if !spawned {
+                sim.spawn_player_random(pid);
+            }
+            if let Some(OpponentController::Scripted(b)) = opponents.get_mut(idx) {
+                b.spawned = true;
+            }
+        }
+        if !sim.players[agent_id as usize].has_spawned {
+            spawn_agent(&mut sim, agent_id, start_net);
+        }
+        for opp in opponents.iter_mut().skip(num_nations) {
+            if let OpponentController::Scripted(bot) = opp {
+                bot.act(&mut sim);
+            }
+        }
+        sim.end_spawn_phase();
+        return (sim, agent_id, 1 + num_nations + extra_human_rivals, opponents, lobby_family);
     }
 
     let agent_spawn_rank = rng.gen_range(0..effective_humans.max(1));
@@ -888,6 +1021,8 @@ impl VecFrontEnv {
         d.set_item("buff_wins", agg.buff_wins)?;
         d.set_item("league_eps", agg.league_eps)?;
         d.set_item("league_wins", agg.league_wins)?;
+        d.set_item("crowded_eps", agg.crowded_eps)?;
+        d.set_item("crowded_wins", agg.crowded_wins)?;
         Ok(d)
     }
 
@@ -1154,6 +1289,16 @@ fn collect_start_dataset<'py>(
                 cfg.max_ticks = rollout_ticks;
                 cfg.fast_spawn_phase = true;
 
+                // Mix 45% realistic Crowded Nation+Bot lobbies (matching live server!) with 55% 2/4/6p Expert/GoodHuman lobbies!
+                let crowded_lobby = rng.gen_bool(0.45);
+                if crowded_lobby {
+                    cfg.difficulty = match rng.gen_range(0..4) {
+                        0 => Difficulty::Easy,
+                        1 => Difficulty::Medium,
+                        2 => Difficulty::Hard,
+                        _ => Difficulty::Impossible,
+                    };
+                }
                 let eff_humans = if num_humans == 0 {
                     *[2usize, 4, 6].get(rng.gen_range(0..3)).unwrap()
                 } else {
@@ -1163,27 +1308,52 @@ fn collect_start_dataset<'py>(
                 let mut base_sim = GameSim::new(map.clone(), cfg.clone());
                 let agent_id = base_sim.add_player("FrontAI", PlayerType::Human, PlayerBuffs::default());
                 let experts = OpponentStyle::expert_archetypes();
-                let mut opp_specs: Vec<(PlayerId, OpponentStyle)> = Vec::new();
-                for i in 0..eff_humans.saturating_sub(1) {
-                    let pid = base_sim.add_player(format!("E_{}", i), PlayerType::Human, PlayerBuffs::default());
-                    let st = if gh_lobby {
-                        OpponentStyle::GoodHuman
-                    } else {
-                        experts[rng.gen_range(0..experts.len())]
-                    };
-                    opp_specs.push((pid, st));
-                }
-                for i in 0..num_bots {
-                    let pid = base_sim.add_player(format!("B_{}", i), PlayerType::Bot, PlayerBuffs::default());
-                    opp_specs.push((pid, OpponentStyle::Bot));
+                let mut opp_specs: Vec<(PlayerId, PlayerType, OpponentStyle)> = Vec::new();
+                if crowded_lobby {
+                    let num_nations = rng.gen_range(16..=28);
+                    for i in 0..num_nations {
+                        let pid = base_sim.add_player(format!("N_{}", i), PlayerType::Nation, PlayerBuffs::default());
+                        opp_specs.push((pid, PlayerType::Nation, OpponentStyle::Nation));
+                    }
+                    let c_bots = rng.gen_range(12..=18);
+                    for i in 0..c_bots {
+                        let pid = base_sim.add_player(format!("B_{}", i), PlayerType::Bot, PlayerBuffs::default());
+                        opp_specs.push((pid, PlayerType::Bot, OpponentStyle::Bot));
+                    }
+                } else {
+                    for i in 0..eff_humans.saturating_sub(1) {
+                        let pid = base_sim.add_player(format!("E_{}", i), PlayerType::Human, PlayerBuffs::default());
+                        let st = if gh_lobby {
+                            OpponentStyle::GoodHuman
+                        } else {
+                            experts[rng.gen_range(0..experts.len())]
+                        };
+                        opp_specs.push((pid, PlayerType::Human, st));
+                    }
+                    for i in 0..num_bots {
+                        let pid = base_sim.add_player(format!("B_{}", i), PlayerType::Bot, PlayerBuffs::default());
+                        opp_specs.push((pid, PlayerType::Bot, OpponentStyle::Bot));
+                    }
                 }
 
-                let pre_spawn_count = rng.gen_range(0..=opp_specs.len().min(eff_humans));
+                let pre_spawn_count = if crowded_lobby {
+                    rng.gen_range(6..=opp_specs.len().min(20))
+                } else {
+                    rng.gen_range(0..=opp_specs.len().min(eff_humans))
+                };
                 let mut pre_bots: Vec<ScriptedBot> = opp_specs
                     .iter()
-                    .map(|&(pid, st)| ScriptedBot::new(pid, st, &mut rng))
+                    .map(|&(pid, _, st)| ScriptedBot::new(pid, st, &mut rng))
                     .collect();
-                for b in pre_bots.iter_mut().take(pre_spawn_count) {
+                for (i, b) in pre_bots.iter_mut().take(pre_spawn_count).enumerate() {
+                    if crowded_lobby && i < map.nations.len() {
+                        let mn = &map.nations[i];
+                        let t = map.tile_ref(mn.x.min(map.width - 1), mn.y.min(map.height - 1));
+                        if base_sim.spawn_player_at(b.player_id, t) {
+                            b.spawned = true;
+                            continue;
+                        }
+                    }
                     b.act(&mut base_sim);
                 }
 
@@ -1224,12 +1394,7 @@ fn collect_start_dataset<'py>(
                     let aid = sim.add_player("FrontAI", PlayerType::Human, PlayerBuffs::default());
                     let mut bots = Vec::new();
                     let mut roll_rng = ChaCha8Rng::seed_from_u64(ep_seed.wrapping_add(777));
-                    for &(pid_orig, st) in &opp_specs {
-                        let ptype = if st == OpponentStyle::Bot {
-                            PlayerType::Bot
-                        } else {
-                            PlayerType::Human
-                        };
+                    for &(pid_orig, ptype, st) in &opp_specs {
                         let pid = sim.add_player(format!("O_{}", pid_orig), ptype, PlayerBuffs::default());
                         bots.push(ScriptedBot::new(pid, st, &mut roll_rng));
                     }

@@ -25,7 +25,9 @@ from models import (
     mil_uses_ratio,
 )
 
-# 14 diverse training maps (strictly disjoint from VAL_MAPS, UNTOUCHED_TEST_MAPS, and LOCKED_TEST_MAPS!)
+# 36 super-diverse training maps spanning continents, archipelagos, islands, straits, mountains, and tourney maps!
+# Strictly disjoint from VAL_MAPS (europe, britannia, africa), UNTOUCHED_TEST_MAPS (italia, balkans, china, canada),
+# and LOCKED_TEST_MAPS (france, japan, scandinavia, indiansubcontinent)!
 TRAIN_MAPS = [
     "world",
     "pangaea",
@@ -41,6 +43,28 @@ TRAIN_MAPS = [
     "middleeast",
     "eastasia",
     "oceania",
+    "mexico",
+    "ukraine",
+    "turkiye",
+    "california",
+    "mena",
+    "marenostrum",
+    "ottomanempire",
+    "worldinverted",
+    "caribbean",
+    "aegean",
+    "archipelagosea",
+    "southeastasia",
+    "newzealand",
+    "iceland",
+    "madagascar",
+    "fourislands",
+    "hawaii",
+    "alps",
+    "caucasus",
+    "straitofgibraltar",
+    "bosphorusstraits",
+    "tourney1",
 ]
 # Validation maps ONLY for checkpoint selection (untouched: italia, balkans, china, canada; locked: france, japan, scandinavia, indiansubcontinent)
 VAL_MAPS = ["europe", "britannia", "africa"]
@@ -580,17 +604,19 @@ def main() -> None:
         if update == start_update or update == args.critic_warmup or update % 5 == 0 or update == args.updates:
             st = env.pop_episode_stats()
             ep_n = max(int(st["episodes"]), 1)
+            conq_pct = st["conquest_wins"] / ep_n * 100.0
             gh_str = f"{st['gh_wins']/st['gh_eps']*100:4.0f}%" if st["gh_eps"] > 0 else "  - "
             ex_str = f"{st['exp_wins']/st['exp_eps']*100:4.0f}%" if st["exp_eps"] > 0 else "  - "
             bf_str = f"{st['buff_wins']/st['buff_eps']*100:4.0f}%" if st["buff_eps"] > 0 else "  - "
             lg_str = f"{st['league_wins']/st['league_eps']*100:4.0f}%" if st["league_eps"] > 0 else "  - "
+            cr_str = f"{st['crowded_wins']/st['crowded_eps']*100:4.0f}%" if st.get("crowded_eps", 0) > 0 else "  - "
             tag = "CRITIC_WARMUP" if in_warmup else label
             print(
-                f"Upd {update:04d}/{args.updates} [{tag}] | wr={roll_wr*100:5.1f}% (GH={gh_str} Exp={ex_str} Buf={bf_str} Lge={lg_str}) "
+                f"Upd {update:04d}/{args.updates} [{tag}] | wr={roll_wr*100:5.1f}% conq={conq_pct:4.0f}% "
+                f"(Crd={cr_str} GH={gh_str} Exp={ex_str} Buf={bf_str} Lge={lg_str}) "
                 f"| pl={roll_pl:.2f} | EV={explained_var:+.2f} vf={v_loss_acc/max(mb_cnt,1):.4f} "
                 f"ent={ent_acc/max(mb_cnt,1):.2f}/{econ_ent_acc/max(mb_cnt,1):.2f} kl={approx_kl_acc/max(mb_cnt,1):.4f} "
                 f"| SAM={st['sams_built']/ep_n:.2f} Silo={st['silos_built']/ep_n:.2f} Hyd={st['hydro_fired']/ep_n:.2f} "
-                f"Res={st['reserves_started']/ep_n:.1f}->{st['reserves_completed']/ep_n:.1f} "
                 f"| {total_decisions/1e6:.2f}M ({sps:.0f}/s)",
                 flush=True,
             )
@@ -627,6 +653,11 @@ def main() -> None:
                 ruleset=eval_rs, opponent_tier=1, opponent_buff=1.0, num_humans=6, num_bots=args.num_bots,
                 max_ticks=args.max_ticks, start_net_path=start_net_path, strategy_net_path=str(tmp_w), seed=8888,
             )
+            eval_crowded = front_sim_py.evaluate_rust_agent(
+                map_dirs=val_maps, num_games=eg_half, variant="map16x", max_dim=args.eval_max_dim,
+                ruleset=eval_rs, opponent_tier=4, opponent_buff=1.10, num_humans=1, num_bots=18,
+                max_ticks=args.max_ticks, start_net_path=start_net_path, strategy_net_path=str(tmp_w), seed=13333,
+            )
             eval_6p_b15 = front_sim_py.evaluate_rust_agent(
                 map_dirs=val_maps, num_games=eg_half, variant="map16x", max_dim=args.eval_max_dim,
                 ruleset=eval_rs, opponent_tier=3, opponent_buff=1.15, num_humans=6, num_bots=args.num_bots,
@@ -643,20 +674,24 @@ def main() -> None:
             wr6 = eval_6p["win_rate"]
             wr4g = eval_4p_gh["win_rate"]
             wr6g = eval_6p_gh["win_rate"]
+            wrcrd = eval_crowded["win_rate"]
+            conq_crd = eval_crowded["conquest_wins"] / max(eval_crowded["games"], 1)
+            conq_6p = eval_6p["conquest_wins"] / max(eval_6p["games"], 1)
             wrb15 = eval_6p_b15["win_rate"]
             wrb20 = eval_6p_b20["win_rate"]
 
-            core = [wr2, wr4, wr6, wr4g, wr6g]
+            core = [wr2, wr4, wr6, wr4g, wr6g, wrcrd]
             mean_core = float(np.mean(core))
             min_core = float(min(core))
             deficit_90 = float(sum(max(0.0, 0.90 - w) for w in core))
-            # Weak-suite-aware selection score: penalizes any core suite below 90% AND strongly rewards +15%/+20% buffed mastery!
-            sel_score = mean_core - 0.60 * deficit_90 + 0.14 * wrb15 + 0.14 * wrb20
+            # Selection score balances 6p Expert/GoodHuman, Crowded Real-Server Nations, true Conquest rate, and +15%/+20% Buffed!
+            sel_score = mean_core - 0.55 * deficit_90 + 0.14 * wrb15 + 0.14 * wrb20 + 0.10 * (0.5 * conq_crd + 0.5 * conq_6p)
             last_val_min_core = min_core
 
             print(
-                f"  [VAL {eval_rs.upper()}] Exp(1v1={wr2*100:5.1f}% 4p={wr4*100:5.1f}% 6p={wr6*100:5.1f}%) "
-                f"| GH(4p={wr4g*100:5.1f}% 6p={wr6g*100:5.1f}% SAM={eval_6p_gh['avg_sams']:.2f} Silo={eval_6p_gh['avg_silos']:.2f} Hyd={eval_6p_gh['avg_hydro']:.2f}) "
+                f"  [VAL {eval_rs.upper()}] Crd={wrcrd*100:5.1f}%(cq={conq_crd*100:4.0f}%) "
+                f"| Exp(1v1={wr2*100:5.1f}% 4p={wr4*100:5.1f}% 6p={wr6*100:5.1f}% cq={conq_6p*100:4.0f}%) "
+                f"| GH(4p={wr4g*100:5.1f}% 6p={wr6g*100:5.1f}%) "
                 f"| Buf(+15%={wrb15*100:5.1f}% +20%={wrb20*100:5.1f}%) "
                 f"| minCore={min_core*100:5.1f}% sel={sel_score*100:5.1f}",
                 flush=True,
@@ -668,9 +703,12 @@ def main() -> None:
                 "stage": label,
                 "roll_wr": roll_wr,
                 "explained_var": explained_var,
+                "val_crowded_wr": wrcrd,
+                "val_crowded_conq": conq_crd,
                 "val_1v1_wr": wr2,
                 "val_4p_wr": wr4,
                 "val_6p_wr": wr6,
+                "val_6p_conq": conq_6p,
                 "val_4p_gh_wr": wr4g,
                 "val_6p_gh_wr": wr6g,
                 "val_6p_b15_wr": wrb15,

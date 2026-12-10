@@ -332,7 +332,12 @@ impl ScriptedBot {
 
     fn act_nation(&mut self, sim: &mut GameSim) {
         let pid = self.player_id;
-        // Handle incoming alliance requests selectively
+        let diff = sim.config.difficulty;
+        let is_hard_plus = matches!(diff, Difficulty::Hard | Difficulty::Impossible);
+        let is_impossible = diff == Difficulty::Impossible;
+
+        // Handle incoming alliance requests selectively (Hard/Impossible guard against runaway leaders!)
+        let non_fallout = sim.non_fallout_land().max(1) as f64;
         let reqs: Vec<PlayerId> = sim
             .alliance_requests
             .iter()
@@ -340,7 +345,10 @@ impl ScriptedBot {
             .map(|r| r.from)
             .collect();
         for from in reqs {
-            if !sim.players[from as usize].is_traitor(sim.tick)
+            let from_share = sim.players[from as usize].num_tiles_owned as f64 / non_fallout;
+            let reject_leader = is_hard_plus && from_share > 0.25;
+            if !reject_leader
+                && !sim.players[from as usize].is_traitor(sim.tick)
                 && sim.players[pid as usize].relation(from) >= 0.0
                 && sim.alliances.iter().filter(|a| a.a == pid || a.b == pid).count() < 2
             {
@@ -348,30 +356,76 @@ impl ScriptedBot {
             }
         }
 
-        // Economy buildings (Nation ratio-driven)
+        // Economy buildings (Nation ratio-driven: Cities, Ports, Factories, DefensePosts, Warships, Silos, SAMs!)
         self.try_nation_structures(sim);
 
-        // Attacks
         let max_t = sim.max_troops(pid);
         let troops = sim.players[pid as usize].troops;
+        let tr = troops / max_t.max(1.0);
         let nbrs = sim.border_neighbors(pid);
 
-        if nbrs.contains_key(&0) && troops / max_t.max(1.0) > 0.25 {
-            let send = (troops - max_t * self.expand_ratio).max(troops * 0.2) as u64;
-            sim.apply_action(pid, GameAction::Attack { target: 0, troops: send });
+        // Aggressive Terra Nullius blitz (matching real OpenFrontIO NationExecution!)
+        let tn_thresh = match diff {
+            Difficulty::Easy => 0.30,
+            Difficulty::Medium => 0.26,
+            Difficulty::Hard => 0.22,
+            Difficulty::Impossible => 0.18,
+        };
+        if nbrs.contains_key(&0) && tr > tn_thresh {
+            let frac = if is_hard_plus { 0.30 } else { 0.22 };
+            let send = (troops - max_t * self.expand_ratio).max(troops * frac) as u64;
+            if send >= 200 {
+                sim.apply_action(pid, GameAction::Attack { target: 0, troops: send });
+            }
+            if tr < 0.55 {
+                return;
+            }
+        }
+
+        // Real OpenFrontIO CRUSH_TARGET_TROOP_SHARE: immediately crush tiny weak bordering enemies even below trigger!
+        let crush_share = match diff {
+            Difficulty::Easy => 0.0,
+            Difficulty::Medium => 0.06,
+            Difficulty::Hard => 0.12,
+            Difficulty::Impossible => 0.18,
+        };
+        if crush_share > 0.0 && tr > 0.22 {
+            let crush_tgt = nbrs
+                .keys()
+                .copied()
+                .filter(|&id| {
+                    id != 0
+                        && sim.players[id as usize].alive
+                        && !sim.is_allied(pid, id)
+                        && sim.players[id as usize].troops < troops * crush_share
+                })
+                .min_by(|&a, &b| sim.players[a as usize].troops.total_cmp(&sim.players[b as usize].troops));
+            if let Some(tid) = crush_tgt {
+                let send = ((sim.players[tid as usize].troops * 2.5).max(troops * 0.20)).min(troops * 0.45) as u64;
+                if send >= 300 {
+                    sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+                    return;
+                }
+            }
+        }
+
+        let eff_trigger = if is_impossible {
+            self.trigger_ratio * 0.85
+        } else if is_hard_plus {
+            self.trigger_ratio * 0.92
+        } else {
+            self.trigger_ratio
+        };
+        if tr < eff_trigger {
             return;
         }
 
-        if troops / max_t.max(1.0) < self.trigger_ratio {
+        let send = (troops - max_t * self.reserve_ratio).max(troops * 0.20) as u64;
+        if send < 400 {
             return;
         }
 
-        let send = (troops - max_t * self.reserve_ratio).max(0.0) as u64;
-        if send < 500 {
-            return;
-        }
-
-        // Priority: weak Bot -> incoming retaliate -> weakest non-ally neighbor
+        // Priority: weak Bot -> incoming retaliate -> weakest non-ally neighbor -> amphibious island-hop!
         let weak_bot = nbrs
             .keys()
             .copied()
@@ -403,16 +457,60 @@ impl ScriptedBot {
             .min_by(|&a, &b| sim.players[a as usize].troops.total_cmp(&sim.players[b as usize].troops));
 
         if let Some(tid) = target {
-            if sim.players[tid as usize].troops < troops * 1.15 {
+            let mult = if is_hard_plus { 1.35 } else { 1.15 };
+            if sim.players[tid as usize].troops < troops * mult || tr > 0.78 {
                 sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+            }
+        } else if tr > 0.65 && sim.boats.iter().filter(|b| b.alive && b.owner == pid).count() < 2 {
+            // Landlocked on continent/island -> launch amphibious raid!
+            let boat_send = (troops * 0.25) as u64;
+            if boat_send >= 1000 {
+                let mut my_wcomps = std::collections::HashSet::new();
+                for &sh in &sim.map.shore_tiles {
+                    if sim.owner(sh) == pid {
+                        let (wcs, cnt) = sim.map.adjacent_water_comps(sh);
+                        for &wc in &wcs[..cnt] {
+                            my_wcomps.insert(wc);
+                        }
+                    }
+                }
+                if !my_wcomps.is_empty() {
+                    let step = (sim.map.shore_tiles.len() / 64).max(1);
+                    let mut chosen_dst = None;
+                    for &sh in sim.map.shore_tiles.iter().step_by(step) {
+                        let ow = sim.owner(sh);
+                        if ow != pid && (ow == 0 || !sim.is_allied(pid, ow)) {
+                            let (wcs, cnt) = sim.map.adjacent_water_comps(sh);
+                            if wcs[..cnt].iter().any(|wc| my_wcomps.contains(wc)) {
+                                chosen_dst = Some(sh);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(sh) = chosen_dst {
+                        let _ = sim.apply_action(pid, GameAction::BoatAttack { dst_tile: sh, troops: boat_send });
+                    }
+                }
             }
         }
 
-        // Atom bomb if has ready silo and gold
-        if sim.tick >= self.last_nuke_tick + 120 && sim.players[pid as usize].gold >= sim.unit_cost(pid, UnitType::AtomBomb) {
-            if let Some(tile) = find_best_nuke_target(sim, pid, None, false) {
-                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::AtomBomb, tile }) {
-                    self.last_nuke_tick = sim.tick;
+        // Nuclear strikes (H-Bomb on Hard/Impossible when rich, else Atom Bomb!)
+        let nuke_cd = if is_impossible { 70 } else if is_hard_plus { 95 } else { 140 };
+        if sim.tick >= self.last_nuke_tick + nuke_cd {
+            let gold = sim.players[pid as usize].gold;
+            if is_hard_plus && gold >= sim.unit_cost(pid, UnitType::HydrogenBomb) {
+                if let Some(tile) = find_best_nuke_target(sim, pid, None, true) {
+                    if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::HydrogenBomb, tile }) {
+                        self.last_nuke_tick = sim.tick;
+                        return;
+                    }
+                }
+            }
+            if gold >= sim.unit_cost(pid, UnitType::AtomBomb) {
+                if let Some(tile) = find_best_nuke_target(sim, pid, None, false) {
+                    if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::AtomBomb, tile }) {
+                        self.last_nuke_tick = sim.tick;
+                    }
                 }
             }
         }
@@ -424,13 +522,20 @@ impl ScriptedBot {
         let cities = sim.players[pid as usize].owned_count(UnitType::City);
         let ports = sim.players[pid as usize].owned_count(UnitType::Port);
         let factories = sim.players[pid as usize].owned_count(UnitType::Factory);
+        let dps = sim.players[pid as usize].owned_count(UnitType::DefensePost);
+        let warships = sim.players[pid as usize].owned_count(UnitType::Warship);
         let silos = sim.players[pid as usize].owned_count(UnitType::MissileSilo);
         let sams = sim.players[pid as usize].owned_count(UnitType::SAMLauncher);
+        let is_hard_plus = matches!(sim.config.difficulty, Difficulty::Hard | Difficulty::Impossible);
 
         let city_cost = sim.unit_cost(pid, UnitType::City);
         if gold >= city_cost && (cities == 0 || cities <= ports + factories) {
             if let Some(t) = find_best_interior_tile(sim, pid) {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::City, tile: t }) {
+                    return;
+                }
+            } else if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::City) {
+                if sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid }) {
                     return;
                 }
             }
@@ -447,6 +552,26 @@ impl ScriptedBot {
         if gold >= fac_cost && (factories as f64) < (cities as f64) * 0.75 {
             if let Some(t) = find_best_factory_tile(sim, pid) {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Factory, tile: t }) {
+                    return;
+                }
+            }
+        }
+        if is_hard_plus && cities >= 2 && dps < 2 && gold >= sim.unit_cost(pid, UnitType::DefensePost) {
+            if let Some(t) = find_best_defense_post_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile: t }) {
+                    return;
+                }
+            }
+        }
+        if is_hard_plus && ports >= 1 && warships < 2 && gold >= sim.unit_cost(pid, UnitType::Warship) {
+            let pref = sim.map.scaled_radius(10.0).round() as i32;
+            if let Some(wt) = sim
+                .structures
+                .iter()
+                .filter(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
+                .find_map(|s| sim.map.find_warship_patrol_water_tile(s.tile, pref))
+            {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Warship, tile: wt }) {
                     return;
                 }
             }
