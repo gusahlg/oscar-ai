@@ -158,7 +158,7 @@ async function main() {
         if (!runner || !resp || !Array.isArray(resp.intents) || resp.intents.length === 0) return;
         const curGame: any = runner.game;
         const age = curGame.ticks() - tick;
-        const isSpawnResp = resp.intents.some((it: any) => it?.kind === "Spawn");
+        const isSpawnResp = resp.intents.some((it: any) => it?.type === "spawn");
         if (!isSpawnResp && age > 15) return; // Discard stale combat decision if laptop briefly paused (never drop spawn!)
         const curMe = myClientID ? curGame.playerByClientID(myClientID) : null;
         const validated = bridge.validateAndMapIntents(resp.intents, curGame, curMe);

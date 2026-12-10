@@ -524,11 +524,15 @@ const server = http.createServer(async (req, res) => {
     ...req.headers,
     host: `127.0.0.1:${target.port}`,
   };
-  // Disable upstream compression for HTML, create_game, or Worker.worker JS (for lockstep rules flag injection!)
+  // Disable upstream compression & conditional 304 caching for HTML, create_game, or Worker JS
+  // (prevents stale cached worker bundles from causing lockstep desync when switching rulesets!)
   const accept = String(req.headers.accept || "");
-  const isWorkerJs = args.ruleset === "frontwars" && /\/Worker\.worker-[^/]+\.js$/.test(pathname);
-  if (accept.includes("text/html") || target.isCreateGame || isWorkerJs) {
+  const isWorkerAsset = /\/(?:Worker|ReplayProcessor)\.worker-[^/]+\.js$/.test(pathname);
+  const isWorkerJs = args.ruleset === "frontwars" && isWorkerAsset;
+  if (accept.includes("text/html") || target.isCreateGame || isWorkerAsset) {
     delete proxyHeaders["accept-encoding"];
+    delete proxyHeaders["if-none-match"];
+    delete proxyHeaders["if-modified-since"];
   }
 
   const proxyReq = http.request(
@@ -588,6 +592,7 @@ const server = http.createServer(async (req, res) => {
           const outHeaders = { ...proxyRes.headers };
           delete outHeaders["content-length"];
           delete outHeaders["content-encoding"];
+          delete outHeaders["etag"];
           if (shouldPatchWorkerJs || shouldBufferHtml) {
             outHeaders["cache-control"] = "no-store";
           }
@@ -597,7 +602,11 @@ const server = http.createServer(async (req, res) => {
           res.end(buf);
         });
       } else {
-        res.writeHead(proxyRes.statusCode ?? 502, proxyRes.headers);
+        const outHeaders = isWorkerAsset
+          ? { ...proxyRes.headers, "cache-control": "no-store" }
+          : proxyRes.headers;
+        if (isWorkerAsset) delete outHeaders["etag"];
+        res.writeHead(proxyRes.statusCode ?? 502, outHeaders);
         proxyRes.pipe(res);
       }
     },
