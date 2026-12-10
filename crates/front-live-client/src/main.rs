@@ -95,7 +95,17 @@ enum BridgeInMsg {
         alliances: Vec<(String, String)>,
         incoming_requests: Vec<String>,
         mirvs_launched: u32,
+        #[serde(default)]
+        nukes: Vec<LiveNuke>,
     },
+}
+
+#[derive(Debug, Deserialize)]
+struct LiveNuke {
+    owner_small_id: u16,
+    unit_type: String,
+    dst_tile: u32,
+    current_tile: u32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,6 +180,7 @@ fn parse_unit_type_str(s: &str) -> Option<UnitType> {
         "Atom Bomb" => Some(UnitType::AtomBomb),
         "Hydrogen Bomb" => Some(UnitType::HydrogenBomb),
         "MIRV" => Some(UnitType::MIRV),
+        "MIRV Warhead" => Some(UnitType::MIRVWarhead),
         _ => None,
     }
 }
@@ -252,6 +263,7 @@ fn run_ipc_brain(
                 alliances,
                 incoming_requests,
                 mirvs_launched,
+                nukes,
             } => {
                 let Some(ref map) = cached_map else {
                     continue;
@@ -404,6 +416,34 @@ fn run_ipc_brain(
                         active: true,
                         heap: std::collections::BinaryHeap::new(),
                         border_set: std::collections::HashSet::new(),
+                    });
+                }
+
+                // Populate in-flight nukes so StrategyNet v4 sees incoming nuclear threats live!
+                for (idx, ln) in nukes.iter().enumerate() {
+                    let Some(&owner_sid) = small_to_sim.get(&ln.owner_small_id) else {
+                        continue;
+                    };
+                    let Some(ut) = parse_unit_type_str(&ln.unit_type) else {
+                        continue;
+                    };
+                    let dst = ln.dst_tile.min((total_tiles.saturating_sub(1)) as u32);
+                    let cur = ln.current_tile.min((total_tiles.saturating_sub(1)) as u32);
+                    let target_player = sim.tile_state[dst as usize] & 0x0FFF;
+                    sim.nukes.push(front_sim::InFlightNuke {
+                        id: idx as u32 + 1,
+                        owner: owner_sid,
+                        unit_type: ut,
+                        src_tile: cur,
+                        dst_tile: dst,
+                        target_player,
+                        current_tile: cur,
+                        speed: 4.0,
+                        total_ticks: 20,
+                        elapsed_ticks: 0,
+                        wait_ticks: 0,
+                        targeted_by_sam: false,
+                        alive: true,
                     });
                 }
 

@@ -301,6 +301,7 @@ async function main() {
     }));
 
     const structures: any[] = [];
+    const nukes: any[] = [];
     const attacks: any[] = [];
     const alliances: Array<[string, string]> = [];
     const seenAlliances = new Set<string>();
@@ -325,6 +326,20 @@ async function main() {
             under_construction: u.isUnderConstruction(),
             in_cooldown: u.isInCooldown?.() ?? false,
           });
+        } else if (
+          ut === UnitType.AtomBomb ||
+          ut === UnitType.HydrogenBomb ||
+          ut === UnitType.MIRV ||
+          ut === UnitType.MIRVWarhead
+        ) {
+          if (u.isActive?.() !== false) {
+            nukes.push({
+              owner_small_id: p.smallID(),
+              unit_type: ut,
+              dst_tile: u.tileTarget?.() ?? u.tile(),
+              current_tile: u.tile(),
+            });
+          }
         }
       }
       for (const a of p.outgoingAttacks()) {
@@ -364,6 +379,7 @@ async function main() {
       alliances,
       incoming_requests: incomingRequests,
       mirvs_launched: game.mirvsLaunched?.() ?? 0,
+      nukes,
     };
 
     const resp = await brain.send(stateMsg);
@@ -460,6 +476,11 @@ async function main() {
                     `troops=${Math.floor(Number(me.troops()))} gold=${Number(me.gold())} intents=${intentsSentCount}`,
                 );
               }
+            }
+            if (runner.game.getWinner?.() !== null && runner.game.getWinner?.() !== undefined) {
+              console.log(`[FrontAI] GAME_OVER at tick=${tick}; exiting cleanly.`);
+              ws.close();
+              break;
             }
             if (opts.maxTicks > 0 && tick >= opts.maxTicks) {
               console.log(`[FrontAI] Reached maxTicks=${opts.maxTicks}; exiting cleanly.`);

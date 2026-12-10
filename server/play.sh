@@ -6,6 +6,7 @@ OF_DIR="$ROOT/vendor/OpenFrontIO"
 PORT=8080
 RULESET="frontwars"
 TUNNEL_MODE="cloudflare"
+PID_FILE="/tmp/oscar-play.pids"
 
 for arg in "$@"; do
   case "$arg" in
@@ -26,27 +27,61 @@ for arg in "$@"; do
   esac
 done
 
+# Clean up any orphaned processes from an earlier crashed/interrupted play.sh run
+if [[ -f "$PID_FILE" ]]; then
+  while read -r old_pid; do
+    if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+      kill "$old_pid" 2>/dev/null || true
+    fi
+  done < "$PID_FILE"
+  rm -f "$PID_FILE"
+  sleep 0.5
+fi
+pkill -f "[s]erver/gateway.ts.*--port $PORT" 2>/dev/null || true
+
 PIDS=()
+record_pid() {
+  PIDS+=("$1")
+  echo "$1" >> "$PID_FILE"
+}
+
 cleanup() {
   echo ""
   echo "Shutting down Oscar-AI server, gateway, and tunnel..."
   for pid in "${PIDS[@]:-}"; do
     kill "$pid" 2>/dev/null || true
   done
+  # Also stop any child workers spawned by Server.ts / active AIs
+  pkill -P $$ 2>/dev/null || true
+  rm -f "$PID_FILE"
   wait 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
+rm -f "$PID_FILE"
 
-# 1. Ensure Rust live-client binary is built
-if [[ ! -x "$ROOT/target/release/front-live-client" ]]; then
-  echo "[1/4] Building pure-Rust Oscar-AI client binary..."
-  (cd "$ROOT" && cargo build --release -p front-live-client)
+# 1. Always ensure pure-Rust live-client binary is synced with latest pulled code (~0.2s if cached)
+echo "[1/4] Checking pure-Rust Oscar-AI client binary..."
+(cd "$ROOT" && cargo build --release -p front-live-client --quiet)
+
+# 2. Ensure vendor/OpenFrontIO exists, apply opt-in FrontWars ruleset patch, and build web bundle if needed
+if [[ ! -d "$OF_DIR/node_modules" ]]; then
+  echo "[2/4] Bootstrapping vendor/OpenFrontIO (one-time setup)..."
+  mkdir -p "$ROOT/vendor"
+  if [[ ! -d "$OF_DIR/.git" ]]; then
+    git clone --depth 1 https://github.com/openfrontio/OpenFrontIO.git "$OF_DIR"
+  fi
+  (cd "$OF_DIR" && npm ci)
 fi
 
-# 2. Ensure opt-in FrontWars ruleset patch & production web bundle exist
-(cd "$OF_DIR" && npx tsx "$ROOT/server/apply_frontwars_rules.ts")
-if [[ ! -f "$OF_DIR/static/index.html" ]]; then
-  echo "[2/4] Building single-origin browser client bundle (one-time ~15s)..."
+PATCH_OUT="$(cd "$OF_DIR" && npx tsx "$ROOT/server/apply_frontwars_rules.ts")"
+echo "$PATCH_OUT"
+CFG_TS="$OF_DIR/packages/engine/src/configuration/Config.ts"
+ENG_TS="$OF_DIR/packages/engine/src/configuration/EngineConfig.ts"
+if [[ ! -f "$OF_DIR/static/index.html" ]] \
+   || echo "$PATCH_OUT" | grep -q "Patched " \
+   || [[ "$CFG_TS" -nt "$OF_DIR/static/index.html" ]] \
+   || [[ "$ENG_TS" -nt "$OF_DIR/static/index.html" ]]; then
+  echo "[2/4] Building single-origin browser client bundle (~15s)..."
   (cd "$OF_DIR" && npm run build-prod)
 fi
 
@@ -68,14 +103,21 @@ echo "[3/4] Starting multiplayer cluster (ruleset=$RULESET)..."
   GIT_COMMIT=DEV \
   npx tsx src/server/Server.ts
 ) > /tmp/oscar-server.log 2>&1 &
-PIDS+=($!)
+record_pid "$!"
 
-for _ in $(seq 1 40); do
+SERVER_OK=0
+for _ in $(seq 1 60); do
   if curl -sf http://127.0.0.1:3000/api/health >/dev/null 2>&1; then
+    SERVER_OK=1
     break
   fi
   sleep 0.5
 done
+if [[ "$SERVER_OK" != "1" ]]; then
+  echo "ERROR: Multiplayer server failed to start on :3000. Tail of /tmp/oscar-server.log:"
+  tail -n 30 /tmp/oscar-server.log || true
+  exit 1
+fi
 
 # 4. Start Single-Port Gateway + In-Browser Oscar-AI Controller
 (
@@ -87,8 +129,21 @@ done
     --num-workers 2 \
     --ruleset "$RULESET"
 ) > /tmp/oscar-gateway.log 2>&1 &
-PIDS+=($!)
-sleep 1
+record_pid "$!"
+
+GW_OK=0
+for _ in $(seq 1 30); do
+  if curl -sf "http://127.0.0.1:$PORT/oscar-ai/status" >/dev/null 2>&1; then
+    GW_OK=1
+    break
+  fi
+  sleep 0.25
+done
+if [[ "$GW_OK" != "1" ]]; then
+  echo "ERROR: Gateway failed to start on :$PORT. Tail of /tmp/oscar-gateway.log:"
+  tail -n 30 /tmp/oscar-gateway.log || true
+  exit 1
+fi
 
 PUBLIC_URL="http://localhost:$PORT"
 if [[ "$TUNNEL_MODE" == "cloudflare" ]]; then
@@ -97,18 +152,18 @@ if [[ "$TUNNEL_MODE" == "cloudflare" ]]; then
   rm -f "$CF_LOG"
   if command -v cloudflared >/dev/null 2>&1; then
     cloudflared tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" >"$CF_LOG" 2>&1 &
-    PIDS+=($!)
+    record_pid "$!"
   elif command -v nix >/dev/null 2>&1; then
     nix run --extra-experimental-features "nix-command flakes" nixpkgs#cloudflared -- \
       tunnel --no-autoupdate --url "http://127.0.0.1:$PORT" >"$CF_LOG" 2>&1 &
-    PIDS+=($!)
+    record_pid "$!"
   else
-    echo "Warning: cloudflared & nix not found — falling back to local LAN URL."
+    echo "Warning: cloudflared & nix not found — falling back to local URL."
     TUNNEL_MODE="local"
   fi
 
   if [[ "$TUNNEL_MODE" == "cloudflare" ]]; then
-    for _ in $(seq 1 60); do
+    for _ in $(seq 1 80); do
       if grep -q "Registered tunnel connection" "$CF_LOG" 2>/dev/null; then
         FOUND=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | head -n1 || true)
         if [[ -n "$FOUND" ]]; then
@@ -119,8 +174,18 @@ if [[ "$TUNNEL_MODE" == "cloudflare" ]]; then
       sleep 0.5
     done
     if [[ "$PUBLIC_URL" == https://* ]]; then
-      echo "  Tunnel connected! Waiting 5s for global DNS propagation..."
+      echo "  Tunnel connected! Waiting for global DNS propagation..."
+      CF_HOST="${PUBLIC_URL#https://}"
       sleep 5
+      # Probe public 1.1.1.1 DNS directly (avoids poisoning local DNS caches with negative NXDOMAIN)
+      if command -v dig >/dev/null 2>&1; then
+        for _ in $(seq 1 10); do
+          if [[ -n "$(dig +short @1.1.1.1 "$CF_HOST" 2>/dev/null || true)" ]]; then
+            break
+          fi
+          sleep 1
+        done
+      fi
     fi
   fi
 elif [[ "$TUNNEL_MODE" == "tailscale" ]]; then

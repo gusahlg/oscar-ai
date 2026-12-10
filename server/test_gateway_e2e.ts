@@ -251,8 +251,44 @@ async function main() {
 
   await fetch(`${GW_URL}/oscar-ai/stop`, { method: "POST" });
   hostWs.close();
+
+  // 5. Verify rematch / second-lobby persistence + multi-AI (+2 AIs) spawn cleanly!
+  console.log("5) Verifying second-lobby persistence & multi-AI (+2) join...");
+  const createRes2 = await fetch(`${GW_URL}/api/create_game`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${crypto.randomUUID()}`,
+    },
+    body: JSON.stringify({}),
+  });
+  if (!createRes2.ok) {
+    throw new Error(`Second create_game failed: ${createRes2.status}`);
+  }
+  const created2 = (await createRes2.json()) as { gameID: string; workerIndex?: number };
+  const code2 = created2.gameID;
+  const st2 = (await (await fetch(`${GW_URL}/oscar-ai/status`)).json()) as {
+    lastLobbyCode: string;
+    activeAIs: Array<{ name: string; status: string }>;
+  };
+  if (st2.lastLobbyCode !== code2) {
+    throw new Error(`Gateway did not auto-update to second lobby ${code2}: ${JSON.stringify(st2)}`);
+  }
+  const join2 = (await (
+    await fetch(`${GW_URL}/oscar-ai/join`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code: code2, count: 2 }),
+    })
+  ).json()) as { ok: boolean; spawned: Array<{ name: string }> };
+  if (!join2.ok || join2.spawned.length !== 2 || join2.spawned[0].name === join2.spawned[1].name) {
+    throw new Error(`Multi-AI spawn failed: ${JSON.stringify(join2)}`);
+  }
+  console.log(`   VERIFIED: Second lobby '${code2}' auto-detected & spawned [${join2.spawned.map((s) => s.name).join(", ")}]!`);
+  await fetch(`${GW_URL}/oscar-ai/stop`, { method: "POST" });
+
   cleanup();
-  console.log(`=== GATEWAY E2E PASSED! (aiSeen=true, aiSpawnSeen=${aiSpawnSeen}, hostTurns=${hostTurns}, FrontWars lockstep verified!) ===`);
+  console.log(`=== GATEWAY E2E PASSED! (aiSeen=true, aiSpawnSeen=${aiSpawnSeen}, hostTurns=${hostTurns}, rematch+multiAI verified!) ===`);
   process.exit(0);
 }
 

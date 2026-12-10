@@ -474,6 +474,10 @@ const server = http.createServer(async (req, res) => {
                   typeof j.workerIndex === "number"
                     ? `/w${j.workerIndex}/game/${j.gameID}`
                     : lobbyWorkerPath(j.gameID);
+                // Purge exited bots from earlier matches when a new lobby/rematch is created
+                for (const [aid, a] of activeAis.entries()) {
+                  if (a.status === "exited") activeAis.delete(aid);
+                }
                 console.log(`[gateway] Detected new private lobby: ${lastLobbyCode} (${lastLobbyPath})`);
               }
             } catch {}
