@@ -413,15 +413,20 @@ impl SingleEnv {
                     }
                 });
 
-            // Decisive Conquest Utility: TRUE CONQUEST (hitting 72%/80% win threshold) pays +2.40..+2.75,
-            // whereas passively stalling to a timeout #1 pays only +1.00 — driving aggressive continental
-            // & amphibious closing instead of hovering at 68%!
+            // Decisive Conquest Utility: TRUE CONQUEST (hitting 72%/80% win threshold) pays +2.40..+2.75.
+            // On Crowded/Friends lobbies, passively stalling to a timeout #1 pays only +0.30 (vs +1.00 on 1v1/4p/6p),
+            // creating huge gradient pressure to break mid/late stalemates and close real 72%/80% conquests!
             if won {
                 if conquest {
                     let speed = 1.0
                         - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32)
                             .clamp(0.0, 1.0);
                     reward += 2.40 + 0.35 * speed;
+                } else if matches!(
+                    self.lobby_family,
+                    LobbyFamily::CrowdedNations | LobbyFamily::FriendsAndNations
+                ) {
+                    reward += 0.30;
                 } else {
                     reward += 1.00;
                 }
@@ -600,20 +605,20 @@ fn build_episode(
         }
     } else {
         let r = rng.gen_range(0..100);
-        if r < 30 {
-            // 30% REAL-SERVER CROWDED NATIONS + BOTS lobbies
+        if r < 38 {
+            // 38% REAL-SERVER CROWDED NATIONS + BOTS lobbies (with exact real-engine Hard/Impossible Nation parity!)
             (LobbyFamily::CrowdedNations, 1.0, 0.0)
-        } else if r < 55 {
+        } else if r < 63 {
             // 25% REAL-SERVER FRIENDS + NATIONS + BOTS lobbies (exact friend multiplayer experience!)
             (LobbyFamily::FriendsAndNations, 1.0, if !league_nets.is_empty() { 0.30 } else { 0.0 })
-        } else if r < 65 {
+        } else if r < 73 {
             // 10% PURE GoodHuman lobbies (2p/4p/6p)
             (LobbyFamily::GoodHuman, 1.0, 0.0)
-        } else if r < 75 {
+        } else if r < 83 {
             // 10% PURE Unbuffed All-5-Expert lobbies (2p/4p/6p)
             (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
-        } else if r < 87 {
-            // 12% PURE Buffed All-5-Expert lobbies with explicit mass at 1.15x and 1.20x!
+        } else if r < 93 {
+            // 10% PURE Buffed All-5-Expert lobbies with explicit mass at 1.15x and 1.20x!
             if curriculum_tier >= 3 && opponent_buff > 1.0 {
                 let b_roll = rng.gen_range(0..10);
                 let b = if b_roll < 3 && opponent_buff >= 1.15 {
@@ -628,7 +633,7 @@ fn build_episode(
                 (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
             }
         } else if !league_nets.is_empty() {
-            // 13% League Self-Play / Mixed Elite lobbies
+            // 7% League Self-Play / Mixed Elite lobbies
             let b = if curriculum_tier >= 3 && opponent_buff > 1.0 {
                 rng.gen_range(1.0..=opponent_buff)
             } else {
@@ -640,7 +645,7 @@ fn build_episode(
         }
     };
 
-    // For CrowdedNations & FriendsAndNations, sample realistic server difficulties (weighted toward Medium/Hard/Impossible!)
+    // For CrowdedNations & FriendsAndNations, sample realistic server difficulties (weighted 70% toward Hard/Impossible!)
     if matches!(lobby_family, LobbyFamily::CrowdedNations | LobbyFamily::FriendsAndNations) {
         cfg.difficulty = if !randomize_buff {
             if opponent_buff >= 1.2 {
@@ -654,9 +659,9 @@ fn build_episode(
             }
         } else {
             match rng.gen_range(0..20) {
-                0..=2 => Difficulty::Easy,       // 15%
-                3..=7 => Difficulty::Medium,     // 25%
-                8..=14 => Difficulty::Hard,      // 35%
+                0..=1 => Difficulty::Easy,       // 10%
+                2..=5 => Difficulty::Medium,     // 20%
+                6..=14 => Difficulty::Hard,      // 45%
                 _ => Difficulty::Impossible,     // 25%
             }
         };
@@ -719,11 +724,12 @@ fn build_episode(
             let pid = sim.add_player(n_name, PlayerType::Nation, PlayerBuffs::default());
             sim.players[pid as usize].nation_strength = strength;
             let mut nbot = ScriptedBot::new(pid, OpponentStyle::Nation, rng);
+            // Exact OpenFrontIO NationExecution.ts:116-129 attack cadence (structures run at 0, 1/3, 2/3 phase!)
             nbot.cadence = match sim.config.difficulty {
-                Difficulty::Easy => rng.gen_range(40..=60),
-                Difficulty::Medium => rng.gen_range(30..=45),
-                Difficulty::Hard => rng.gen_range(20..=34),
-                Difficulty::Impossible => rng.gen_range(14..=26),
+                Difficulty::Easy => rng.gen_range(65..=100),
+                Difficulty::Medium => rng.gen_range(55..=70),
+                Difficulty::Hard => rng.gen_range(45..=60),
+                Difficulty::Impossible => rng.gen_range(30..=50),
             };
             nbot.offset = rng.gen_range(0..nbot.cadence.max(1));
             opponents.push(OpponentController::Scripted(nbot));

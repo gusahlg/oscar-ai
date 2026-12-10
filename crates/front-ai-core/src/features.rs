@@ -894,9 +894,14 @@ pub fn extract_strategy_obs_with_state(
     mil_mask[0] = true; // Hold is always legal
     let has_troops = troops >= 200.0;
     let can_afford_boat_troops = troops * RATIO_BUCKETS[NUM_RATIO_ACTIONS - 1] >= 300.0;
+    // Aggregate boat burst discipline (identical across PPO log-probs & live execution!):
+    // Limit to 1 active expedition while under land threat or below safe home troop buffer,
+    // while retaining full MAX_BOATS (3) multi-pronged invasions in safe/island endgames!
+    let under_land_threat = total_in > troops * 0.08 || (human_border > 0 && troop_ratio < 0.62);
+    let max_tactical_boats = if under_land_threat { 1 } else { rules::MAX_BOATS };
     let has_tn_shore_boat = can_afford_boat_troops
         && !nbrs.contains_key(&0)
-        && active_boats < rules::MAX_BOATS
+        && active_boats < max_tactical_boats
         && reachable_shore_owners.contains(&0);
     if (has_troops && nbrs.contains_key(&0)) || has_tn_shore_boat {
         mil_mask[1] = true; // Expand Terra Nullius (land OR exact amphibious island-hop!)
@@ -925,14 +930,13 @@ pub fn extract_strategy_obs_with_state(
             mil_mask[2 + slot] = true; // Land Attack
             mil_mask[2 + MAX_ENTITIES + slot] = true; // Encircle / Flank Attack
         }
-        // Prevent 3-boats-in-12-ticks coastal suicide spam against small land neighbors while keeping
-        // full island-hopping, cross-strait invasions, and large-rival coastal flanking!
+        // Prevent 3-boats-in-8-ticks coastal suicide spam while keeping island-hopping & safe invasions!
         let boat_tactically_valid = !my_boat_targets.contains(&eid)
             && (!shares_land || q.num_tiles_owned * 2 >= p.num_tiles_owned);
         if can_hit
             && can_afford_boat_troops
             && entities[slot][24] > 0.5
-            && active_boats < rules::MAX_BOATS
+            && active_boats < max_tactical_boats
             && boat_tactically_valid
         {
             mil_mask[2 + MAX_ENTITIES * 2 + slot] = true; // Amphibious Boat Attack

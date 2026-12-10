@@ -304,11 +304,35 @@ export class LiveBridgeSession {
       }
       return { query: false, forcePick: false };
     }
-    const midTick = Math.max(15, Math.floor(spawnTurns * 0.5));
-    if (!this.recheckedMidSpawn && spawnTurns >= 30 && tick >= midTick && tick < spawnTurns - 10) {
+    // Late-spawn crowding recheck (~1.4s before spawn phase closes, after ~90% of Nation hopping finishes!)
+    const lateTick = Math.max(15, spawnTurns - 14);
+    if (!this.recheckedMidSpawn && spawnTurns >= 30 && tick >= lateTick && tick < spawnTurns - 5) {
       this.recheckedMidSpawn = true;
-      this.lastSpawnQueryTick = tick;
-      return { query: true, forcePick: true };
+      // Only re-query if a Nation/Human hopped close to our current spawn tile (avoids needless jump off a strong spawn!)
+      const myTile = me?.spawnTile?.();
+      let crowded = false;
+      if (myTile != null && game.isValidRef(myTile)) {
+        const w = game.map().width();
+        const mx = myTile % w;
+        const my = (myTile / w) | 0;
+        const nearR = Math.max(24, Math.floor(w * 0.045));
+        const nearR2 = nearR * nearR;
+        for (const p of game.players()) {
+          if (p === me || !p.hasSpawned() || p.type() === PlayerType.Bot) continue;
+          const pt = p.spawnTile?.();
+          if (pt == null || !game.isValidRef(pt)) continue;
+          const dx = (pt % w) - mx;
+          const dy = ((pt / w) | 0) - my;
+          if (dx * dx + dy * dy <= nearR2) {
+            crowded = true;
+            break;
+          }
+        }
+      }
+      if (crowded) {
+        this.lastSpawnQueryTick = tick;
+        return { query: true, forcePick: true };
+      }
     }
     return { query: false, forcePick: false };
   }
@@ -359,7 +383,7 @@ export class LiveBridgeSession {
           const other = al.other(p);
           if (other && other !== p) friendlySmallIds.push(other.smallID());
         }
-        // Include teammates / AFK-friendly checks for our own player so `is_allied` matches `me.isFriendly()` 100%!
+        // Include teammates / AFK-friendly checks, BOTH embargo directions, and numeric [-100, 100] relations!
         if (me && p === me) {
           for (const other of alivePlayers) {
             if (other !== me && me.isFriendly?.(other)) {
@@ -372,12 +396,28 @@ export class LiveBridgeSession {
               embargoSmallIds.push(other.smallID());
             }
           }
-          if (typeof me.allRelationsSorted === "function") {
-            for (const entry of me.allRelationsSorted()) {
-              if (entry.player && entry.player !== me) {
-                relations.push([entry.player.smallID(), Number(entry.relation)]);
+          const rawRelMap: Map<any, number> | undefined = (me as any).relations instanceof Map ? (me as any).relations : undefined;
+          if (rawRelMap) {
+            for (const [other, val] of rawRelMap.entries()) {
+              if (other && other !== me && other.isAlive?.() && typeof val === "number") {
+                relations.push([other.smallID(), val]);
               }
             }
+          } else if (typeof me.allRelationsSorted === "function") {
+            // Map canonical Relation enum (Hostile=0, Distrustful=1, Neutral=2, Friendly=3) to [-100, +100] scale
+            const enumToNum = [-75, -25, 0, 75];
+            for (const entry of me.allRelationsSorted()) {
+              if (entry.player && entry.player !== me) {
+                const idx = Number(entry.relation);
+                const score = idx >= 0 && idx < enumToNum.length ? enumToNum[idx] : 0;
+                relations.push([entry.player.smallID(), score]);
+              }
+            }
+          }
+        } else if (me && p !== me) {
+          // Export opponents' embargoes against us so Rust `sim.can_trade(me, other)` is 100% bidirectional!
+          if (p.hasEmbargoAgainst?.(me)) {
+            embargoSmallIds.push(me.smallID());
           }
         }
       }
@@ -887,6 +927,19 @@ function snapValidWarshipWaterTile(game: any, me: any, preferred: number): numbe
     .filter((u: any) => u.isActive() && !u.isUnderConstruction());
   if (ports.length === 0) return null;
 
+  // Order Ports nearest to `preferred` FIRST so we preserve the chosen ocean/sea component!
+  if (game.isValidRef(preferred)) {
+    const tx = preferred % w;
+    const ty = (preferred / w) | 0;
+    ports.sort((a: any, b: any) => {
+      const at = a.tile();
+      const bt = b.tile();
+      const da = (at % w - tx) ** 2 + (((at / w) | 0) - ty) ** 2;
+      const db = (bt % w - tx) ** 2 + (((bt / w) | 0) - ty) ** 2;
+      return da - db;
+    });
+  }
+
   const radii = [8, 12, 5, 3, 16, 2, 1];
   for (const port of ports) {
     const pt = port.tile();
@@ -951,7 +1004,10 @@ function snapValidStructureTile(game: any, me: any, ut: UnitType, preferred: num
     }
   }
 
-  // 2) Fallback: scan `me`'s border tiles (especially effective for Ports & DefensePosts!)
+  // 2) Fallback: scan `me`'s border tiles (effective for Ports; NEVER snap DefensePosts back onto threatened outer borders!)
+  if (ut === UnitType.DefensePost) {
+    return null;
+  }
   const borders: Set<number> | undefined = me.borderTiles?.();
   if (borders && borders.size > 0) {
     const step = Math.max(1, Math.floor(borders.size / 64));

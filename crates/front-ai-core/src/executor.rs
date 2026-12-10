@@ -67,9 +67,20 @@ fn find_best_hub_interior_tile(sim: &GameSim, pid: PlayerId) -> Option<u32> {
     best.map(|(_, t)| t).or_else(|| find_best_interior_tile(sim, pid))
 }
 
-/// Target the single densest cluster of enemy structures (for SAM-baiting Atom Bombs, Hydrogen Bombs, & MIRVs!).
-fn find_densest_enemy_core(sim: &GameSim, pid: PlayerId, target_id: PlayerId) -> Option<u32> {
+/// Target the single densest cluster of enemy structures (for SAM-baiting Atom Bombs, Hydrogen Bombs, & MIRVs!),
+/// avoiding redundant blast overlap with our own in-flight nukes unless SAM-baiting!
+fn find_densest_enemy_core(sim: &GameSim, pid: PlayerId, target_id: PlayerId, allow_overlap: bool) -> Option<u32> {
     let cluster_r2 = (sim.map.scaled_radius(40.0).powi(2)) as i64;
+    let overlap_r2 = (sim.map.scaled_radius(32.0).powi(2)) as i64;
+    let my_inflight: Vec<u32> = if allow_overlap {
+        Vec::new()
+    } else {
+        sim.nukes
+            .iter()
+            .filter(|n| n.alive && n.owner == pid)
+            .map(|n| n.dst_tile)
+            .collect()
+    };
     let mut best: Option<(f64, u32)> = None;
     for s in &sim.structures {
         if !s.alive || s.owner != target_id {
@@ -86,6 +97,9 @@ fn find_densest_enemy_core(sim: &GameSim, pid: PlayerId, target_id: PlayerId) ->
                     _ => 10.0,
                 };
             }
+        }
+        if !allow_overlap && my_inflight.iter().any(|&nt| sim.map.dist_sq(nt, s.tile) <= overlap_r2) {
+            val *= 0.15;
         }
         if best.map_or(true, |(bs, _)| val > bs) {
             best = Some((val, s.tile));
@@ -226,10 +240,10 @@ pub fn execute_strategy_decision_with_state(
                     // otherwise pick highest-value un-SAM'd cluster!
                     let bait_mode = sim.players[pid as usize].gold >= sim.unit_cost(pid, UnitType::HydrogenBomb);
                     let target_tile = if bait_mode {
-                        find_densest_enemy_core(sim, pid, target_id)
+                        find_densest_enemy_core(sim, pid, target_id, true)
                     } else {
                         find_best_nuke_target(sim, pid, Some(target_id), true)
-                            .or_else(|| find_densest_enemy_core(sim, pid, target_id))
+                            .or_else(|| find_densest_enemy_core(sim, pid, target_id, false))
                     };
                     if let Some(tile) = target_tile {
                         let a = GameAction::BuildUnit {
@@ -246,10 +260,10 @@ pub fn execute_strategy_decision_with_state(
                     // Otherwise target best un-SAM'd cluster so we don't feed a 5M H-Bomb into a ready SAM!
                     let sam_on_cd = obs.entities[slot][30] > 0.45;
                     let target_tile = if sam_on_cd {
-                        find_densest_enemy_core(sim, pid, target_id)
+                        find_densest_enemy_core(sim, pid, target_id, true)
                     } else {
                         find_best_nuke_target(sim, pid, Some(target_id), true)
-                            .or_else(|| find_densest_enemy_core(sim, pid, target_id))
+                            .or_else(|| find_densest_enemy_core(sim, pid, target_id, false))
                     };
                     if let Some(tile) = target_tile {
                         let a = GameAction::BuildUnit {
@@ -268,7 +282,7 @@ pub fn execute_strategy_decision_with_state(
                 }
                 2 => {
                     // MIRV: always smash the densest core!
-                    if let Some(tile) = find_densest_enemy_core(sim, pid, target_id) {
+                    if let Some(tile) = find_densest_enemy_core(sim, pid, target_id, true) {
                         let a = GameAction::BuildUnit {
                             unit_type: UnitType::MIRV,
                             tile,
@@ -399,16 +413,60 @@ pub fn execute_strategy_decision_with_state(
                         }
                         10 => {
                             // CRITICAL: OpenFrontIO `warshipSpawn(tile)` requires a WATER patrol tile
-                            // on the same water component as a ready Port (NOT the Port's land tile!).
+                            // on the same water component as a ready Port! Spread Warships intelligently across
+                            // threatened/underserved oceans & ports instead of stacking all on Port #0!
                             let pref = sim.map.scaled_radius(10.0).round() as i32;
-                            sim.structures
-                                .iter()
-                                .filter(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
-                                .find_map(|s| sim.map.find_warship_patrol_water_tile(s.tile, pref))
-                                .map(|water_tile| GameAction::BuildUnit {
-                                    unit_type: UnitType::Warship,
-                                    tile: water_tile,
-                                })
+                            let near_r2 = (sim.map.scaled_radius(90.0).powi(2)) as i64;
+                            let mut my_ws_by_comp: std::collections::HashMap<u16, usize> =
+                                std::collections::HashMap::new();
+                            let mut enemy_ws_by_comp: std::collections::HashMap<u16, usize> =
+                                std::collections::HashMap::new();
+                            for w in &sim.warships {
+                                if !w.alive {
+                                    continue;
+                                }
+                                let wc = sim.map.water_comp[w.tile as usize];
+                                if wc == 0 {
+                                    continue;
+                                }
+                                if w.owner == pid {
+                                    *my_ws_by_comp.entry(wc).or_insert(0) += 1;
+                                } else if !sim.is_allied(pid, w.owner) {
+                                    *enemy_ws_by_comp.entry(wc).or_insert(0) += 1;
+                                }
+                            }
+                            let mut best_ws: Option<(f64, u32)> = None;
+                            for s in &sim.structures {
+                                if !s.is_ready() || s.owner != pid || s.unit_type != UnitType::Port {
+                                    continue;
+                                }
+                                let Some(wt) = sim.map.find_warship_patrol_water_tile(s.tile, pref) else {
+                                    continue;
+                                };
+                                let wc = sim.map.water_comp[wt as usize];
+                                let my_in_comp = my_ws_by_comp.get(&wc).copied().unwrap_or(0) as f64;
+                                let en_in_comp = enemy_ws_by_comp.get(&wc).copied().unwrap_or(0) as f64;
+                                let near_friendly = sim
+                                    .warships
+                                    .iter()
+                                    .filter(|w| {
+                                        w.alive
+                                            && w.owner == pid
+                                            && sim.map.dist_sq(w.tile, wt) <= near_r2
+                                    })
+                                    .count() as f64;
+                                let score = (if my_in_comp == 0.0 { 10.0 } else { 0.0 })
+                                    + en_in_comp.min(4.0) * 3.5
+                                    - my_in_comp * 3.0
+                                    - near_friendly * 2.5;
+                                if best_ws.map_or(true, |(bs, _)| score > bs) {
+                                    best_ws = Some((score, wt));
+                                }
+                            }
+                            best_ws.map(|(_, water_tile)| GameAction::BuildUnit {
+                                unit_type: UnitType::Warship,
+                                tile: water_tile,
+                            })
                         }
                         11 => find_best_sam_upgrade(sim, pid)
                             .map(|unit_id| GameAction::UpgradeStructure { unit_id }),

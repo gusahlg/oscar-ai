@@ -620,17 +620,21 @@ impl GameSim {
             }
             self.players[attacker as usize].attacks_sent += 1;
 
-            // Relation drop
-            let rel_drop = match self.config.ruleset {
-                Ruleset::FrontWars => -80.0,
-                Ruleset::OpenFront => match self.config.difficulty {
-                    Difficulty::Easy => -60.0,
-                    Difficulty::Medium => -70.0,
-                    Difficulty::Hard => -80.0,
-                    Difficulty::Impossible => -100.0,
-                },
-            };
-            self.players[target as usize].update_relation(attacker, rel_drop);
+            // Relation drop (exact AttackExecution.ts:207 — retaliating against a Hostile attacker doesn't anger them on Med+)
+            let is_retaliation_exempt = self.config.difficulty != Difficulty::Easy
+                && self.players[attacker as usize].relation(target) <= -50.0;
+            if !is_retaliation_exempt {
+                let rel_drop = match self.config.ruleset {
+                    Ruleset::FrontWars => -80.0,
+                    Ruleset::OpenFront => match self.config.difficulty {
+                        Difficulty::Easy => -60.0,
+                        Difficulty::Medium => -70.0,
+                        Difficulty::Hard => -80.0,
+                        Difficulty::Impossible => -100.0,
+                    },
+                };
+                self.players[target as usize].update_relation(attacker, rel_drop);
+            }
         } else {
             self.players[attacker as usize].attacks_sent += 1;
         }
@@ -2840,11 +2844,8 @@ impl GameSim {
         // Only finish early before land threshold when literally every opponent (including Bots) is eliminated!
         if alive_total == 1 {
             if let Some(pid) = last_alive {
-                if (self.players[pid as usize].num_tiles_owned as u64) * 1000 > non_fallout * 500 {
-                    self.won_by_threshold = true;
-                    self.finish_game(Some(pid));
-                    return;
-                }
+                self.finish_game(Some(pid));
+                return;
             }
         } else if alive_non_bots == 0 {
             self.finish_game(best.map(|(_, id)| id));
