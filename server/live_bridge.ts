@@ -290,6 +290,11 @@ export class LiveBridgeSession {
   /** Unified spawn scheduler driven strictly by canonical `me.hasSpawned()` + one mid-spawn crowding recheck! */
   shouldQuerySpawn(game: any, me: any, tick: number): { query: boolean; forcePick: boolean } {
     if (!game.inSpawnPhase()) return { query: false, forcePick: false };
+    const spawnTurns = game.config().numSpawnPhaseTurns?.() ?? 120;
+    // Wait until tick 4 (0.4s into spawn phase) so ALL Bots (tick 2) and Nations (tick 3) have spawned
+    // and StartLocationNet sees the full map occupancy instead of spawning blind on an empty map!
+    const minFirstSpawnTick = Math.min(4, Math.max(0, spawnTurns - 4));
+    if (tick < minFirstSpawnTick) return { query: false, forcePick: false };
     const hasSpawned = Boolean(me && me.hasSpawned());
     if (!hasSpawned) {
       // Wait at least 5 ticks after sending a spawn intent so in-flight spawn executes before retrying!
@@ -299,7 +304,6 @@ export class LiveBridgeSession {
       }
       return { query: false, forcePick: false };
     }
-    const spawnTurns = game.config().numSpawnPhaseTurns?.() ?? 120;
     const midTick = Math.max(15, Math.floor(spawnTurns * 0.5));
     if (!this.recheckedMidSpawn && spawnTurns >= 30 && tick >= midTick && tick < spawnTurns - 10) {
       this.recheckedMidSpawn = true;
