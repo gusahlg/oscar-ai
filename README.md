@@ -14,44 +14,48 @@ A high-performance, pure-Rust headless simulator, reinforcement-learning trainin
   - Verified side-by-side across **44 automated TypeScript ↔ Rust parity checks** (`parity/verify_ts_rust_parity.ts`) against OpenFrontIO's canonical `@openfront/engine` and FrontWars's `DefaultConfig.ts` to 6 decimal places (map loader, `maxTroops`, `troopIncreaseRate` + overcap decay, `goldAdditionRate`, `attackLogic` on Plains/Mountain/DefensePost/Fallout, Port/Factory cost pools, MIRV cost scaling, SAM range & 45-tick dynamic upgrade ramp, `trainSaturation`, FrontWars flat Factory vs `(level+1)` City/Port train gold, iterative exponential nuke troop decay, fallout clearing on reconquest, structure capture on conquest, enclave encirclement annexation, water-only Warship patrol/retreat/healing, and realistic diplomacy).
   - Supports both **`frontwars`** (`72%` win threshold, separate Port/Factory pools, flat `35M` MIRV, `70`-tile SAMs, FrontWars `attackLogic` & train gold) and **`openfront`** (`80%` win threshold, v35+ `attackLogic`, shared Port+Factory pool, `trainSaturation`, `70–102` dynamic SAM range, escalating `25M + 15M*k` MIRV).
 - **Hybrid Pure-Rust Neural AI (`crates/front-ai-core`)** — zero Python/PyTorch runtime dependencies at play time:
-  - **`StartLocationNet`** (`weights/start_net.fwai`, 91 KB): Dual-stream spatial CNN (`9×32×32`) + 16-feature high-resolution candidate scorer featuring **connected-landmass component labeling**, **same-landmass Voronoi open-territory share**, `r=75` open-Plains corridor scoring, and mainland sanity filtering. Trained via 29,400+ paired-seed counterfactual rollouts (`val_top1_adv = +0.550`).
-  - **`StrategyNet`** (`weights/strategy_net.fwai` for FrontWars & `weights/strategy_net_openfront.fwai` for OpenFrontIO, 1.5 MB each): Resolution-invariant dual-stream spatial CNN (`8×16×16`) + **permutation-equivariant relational entity-pointer encoder** (`16 × 32`, with mean-context interaction so every rival is evaluated relative to the full lobby) + **decoupled nonlinear critic** + factored masked policy heads (`military`, `ratio`, `economy`, `nuke/diplomacy`). Verified `< 1e-4` numerical equivalence between PyTorch and pure-Rust inference (`tests/test_equivalence_and_env.py`).
-  - **Tactical Executor**: Translates high-level policy decisions into exact coordinates — Rail-Hub clustered Cities/Ports/Factories inside SAM umbrellas, automatic structure upgrades when spacing is full, neutral-shore island-hopping boats when landlocked, and SAM-cooldown-aware nuclear targeting.
-- **Hardcore Overnight GPU Training (`training/`, `notebooks/front_ai_colab.ipynb`)**:
-  - Trained over **35+ million decisions** via BC warm-start + decoupled critic warmup + long-horizon masked PPO (`γ=0.9995`, `λ=0.985`, `rollout=256`) + **Adaptive Zone-of-Proximal-Development (ZPD) Buffed Opponent Gauntlet** (per-episode buffs sampled up to `+38%` across troop growth, gold, max troops, attack efficiency, and starting gold + shuffled All-5 Expert archetypes + non-allying Atom-Bomb-spamming GoodHumans + League Self-Play).
-  - Includes a turnkey **Google Colab notebook** ([`notebooks/front_ai_colab.ipynb`](notebooks/front_ai_colab.ipynb)) for T4/L4/A100 overnight training with Google Drive checkpointing.
-- **Verifiably Working Live Private-Lobby Multiplayer (`crates/front-live-client`, `server/`)**:
-  - Joins any private lobby on the self-hosted FrontWars/OpenFront server using **only an invite code** (`./server/join_ai.sh <INVITE_CODE>`) over the real binary `zbin` WebSocket protocol, maintaining canonical lockstep state via `@openfront/engine` and driving pure-Rust inference over NDJSON IPC.
-  - Verified end-to-end by `server/run_e2e_test.ts` (real private lobby creation → invite-code join → `lobby_info` check → FrontWars `72%` config → `StartLocationNet` spawn → sustained on-wire combat/diplomacy intents with zero errors and zero engine warnings).
+  - **`StartLocationNet v4`** (`weights/start_net.fwai`, 91 KB): Dual-stream spatial CNN (`9×32×32`) + 16-feature high-resolution candidate scorer featuring **connected-landmass component labeling**, **same-landmass Voronoi open-territory share**, `r=75` open-Plains corridor scoring, and mainland sanity filtering. Refined with counterfactual rollouts against our v4 champion (`+3.9%` overall avg win rate, `+7.3%` vs `+15%` Buffed Experts).
+  - **`StrategyNet v4`** (`weights/strategy_net.fwai` for FrontWars & `weights/strategy_net_openfront.fwai` for OpenFrontIO, 1.5 MB each): Resolution-invariant dual-stream spatial CNN (`8×16×16`) + 72-dim global economy/nuclear/reserve state + **permutation-equivariant relational entity-pointer encoder** (`16 × 32`) + **decoupled nonlinear critic** + 15-action economy head with **persistent `ReserveGoal` savings intents** (`SaveForSAM`, `SaveForSilo`, `SaveForHydro`, `SaveForMIRV`, `CancelReserve`) and fast actor-only pure-Rust inference. Verified `< 1e-4` numerical equivalence between PyTorch and pure-Rust inference (`tests/test_equivalence_and_env.py`).
+  - **Tactical Executor**: Translates high-level policy decisions into exact coordinates — Rail-Hub clustered Cities/Ports/Factories inside SAM umbrellas, dedicated `BuildNewSAM` vs cluster-protecting `UpgradeSAM`, exact water-component-filtered amphibious naval landings, live incoming-nuke radar (`g[67]`), and SAM-cooldown-aware nuclear targeting.
+- **Multi-GPU RL Training (`training/`, `notebooks/front_ai_colab.ipynb`)**:
+  - Trained across **14 diverse maps** via BC warm-start + decoupled critic warmup + long-horizon masked PPO (`γ=0.9997`, `λ=0.992`, `rollout=512`, BF16/TF32) + **Benchmark-Matching Pure Lobby Families** (`30%` GoodHuman, `28%` All-5-Expert, `24%` Buffed Experts up to `+22%`, `18%` League Self-Play) + **140-dim Low-LR Ultra-Precision Polishing** on Google Colab L4 GPUs + local RTX 3070.
+  - Includes a turnkey **Google Colab notebook** ([`notebooks/front_ai_colab.ipynb`](notebooks/front_ai_colab.ipynb)) for L4/T4/A100 training with Google Drive checkpointing.
+- **One-Command Zero-Domain Private-Lobby Multiplayer (`crates/front-live-client`, `server/`)**:
+  - `./server/play.sh` boots a self-hosted multiplayer cluster with **lockstep-verified FrontWars.io rules** (`72%` win, separate Port/Factory pools, flat `35M` MIRV, `70`-tile SAMs), exposes everything over one single port (`server/gateway.ts`), opens an instant free **Cloudflare Quick Tunnel HTTPS URL**, and injects a collapsible **🤖 Oscar-AI** corner pill inside the browser for 1-click AI join and direct friend lobby links.
+  - Verified end-to-end by both `server/test_gateway_e2e.ts` (FrontWars lockstep + 1-click AI join + rematch auto-detect + multi-AI) and `server/run_e2e_test.ts` (CLI invite-code join over real binary `zbin` WebSockets).
 
 ---
 
 ## Verified Benchmark Results (Pure-Rust Inference, Zero-Leakage Splits)
 
 Maps are strictly split with zero leakage:
-- **Train (8)**: `world`, `pangaea`, `northamerica`, `southamerica`, `asia`, `australia`, `mars`, `blacksea`
+- **Train (14)**: `world`, `pangaea`, `northamerica`, `southamerica`, `asia`, `australia`, `mars`, `blacksea`, `mena`, `iceland`, `baikal`, `eastasia`, `between_two_seas`, `giant_world_map`
 - **Validation (3, checkpoint selection only)**: `europe`, `britannia`, `africa`
-- **Untouched Final Test (4, never seen during training)**: `italia`, `balkans`, `china`, `canada`
+- **Untouched Test (4, never trained on)**: `italia`, `balkans`, `china`, `canada`
+- **Strictly Locked New4 (4, never seen during training or tuning)**: `france`, `japan`, `scandinavia`, `indiansubcontinent`
 
-Evaluated via `training/eval_benchmark.py --games 120 --max-dim 140 --max-ticks 6500` (120 games per suite, 10 background bots, realistic anti-cheese diplomacy where 1v1 alliances are always rejected):
+Evaluated via `training/eval_benchmark.py --games 120 --max-dim 140 --max-ticks 6500` (120 games per suite = **1,920 total games**, 10 background bots, realistic anti-cheese diplomacy where 1v1 alliances are always rejected):
 
-| Suite | Maps | Ruleset | Opponents | Wins | Win Rate (95% Wilson CI) | Avg Place |
-| :--- | :--- | :--- | :--- | :---: | :---: | :---: |
-| **1v1 vs Experts** | Untouched Test | FrontWars | Expert (0 alliances) | 116 / 120 | **96.7%** `[91.7%, 98.7%]` | **1.03** |
-| **Higher-Res 220 (6p FFA)** | Untouched (`italia`/`balkans`) | FrontWars | All 5 Experts | 112 / 120 | **93.3%** `[87.4%, 96.6%]` | **1.10** |
-| **4p FFA vs Experts** | Untouched Test | FrontWars | 3 Experts | 108 / 120 | **90.0%** `[83.3%, 94.2%]` | **1.12** |
-| **1v1 vs GoodHuman** | Untouched Test | FrontWars | GoodHuman | 107 / 120 | **89.2%** `[82.3%, 93.6%]` | **1.11** |
-| **Val Maps (6p FFA)** | Validation (3) | FrontWars | All 5 Experts | 107 / 120 | **89.2%** `[82.3%, 93.6%]` | **1.16** |
-| **Seen Maps (6p FFA)** | Seen (4) | FrontWars | All 5 Experts | 103 / 120 | **85.8%** `[78.5%, 91.0%]` | **1.17** |
-| **6p FFA vs All 5 Experts** | Untouched Test | FrontWars | All 5 Experts | 94 / 120 | **78.3%** `[70.1%, 84.8%]` | **1.42** |
-| **4p FFA vs GoodHumans** | Untouched Test | FrontWars | 3 GoodHumans | 79 / 120 | **65.8%** `[57.0%, 73.7%]` | **1.53** |
-| **6p FFA vs GoodHumans** | Untouched Test | FrontWars | 5 GoodHumans | 72 / 120 | **60.0%** `[51.1%, 68.3%]` | **1.85** |
-| **6p FFA vs +15% Buffed** | Untouched Test | FrontWars | All 5 Experts (+15% stats) | 38 / 120 | **31.7%** `[24.0%, 40.4%]` | **2.21** |
-| **6p FFA vs +20% Buffed** | Untouched Test | FrontWars | All 5 Experts (+20% stats) | 24 / 120 | **20.0%** `[13.8%, 28.0%]` | **2.49** |
-| **6p FFA vs All 5 Experts** | Untouched Test | OpenFrontIO | All 5 Experts | 83 / 120 | **69.2%** `[60.4%, 76.7%]` | **1.48** |
-| **4p FFA vs Experts** | Untouched Test | OpenFrontIO | 3 Experts | 78 / 120 | **65.0%** `[56.1%, 72.9%]` | **1.38** |
+| Suite | Maps | Ruleset | Opponents | Wins | Win Rate (95% Wilson CI) | Avg Place | Avg SAMs |
+| :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: |
+| **1v1 vs Experts** | Untouched Test | FrontWars | Expert (0 alliances) | 115 / 120 | **95.8%** `[90.6%, 98.2%]` | **1.04** | 0.58 |
+| **Val Maps (6p FFA)** | Validation (3) | FrontWars | All 5 Experts | 115 / 120 | **95.8%** `[90.6%, 98.2%]` | **1.05** | 1.80 |
+| **6p FFA vs All 5 Experts** | **Locked New4** | FrontWars | All 5 Experts | 113 / 120 | **94.2%** `[88.4%, 97.1%]` | **1.07** | 1.80 |
+| **4p FFA vs Experts** | Untouched Test | FrontWars | 3 Experts | 112 / 120 | **93.3%** `[87.4%, 96.6%]` | **1.09** | 1.38 |
+| **Higher-Res 220 (6p FFA)** | Untouched Test | FrontWars | All 5 Experts | 111 / 120 | **92.5%** `[86.4%, 96.0%]` | **1.12** | 1.38 |
+| **6p FFA vs All 5 Experts** | Untouched Test | FrontWars | All 5 Experts | 109 / 120 | **90.8%** `[84.3%, 94.8%]` | **1.14** | 1.64 |
+| **1v1 vs GoodHuman** | Untouched Test | FrontWars | GoodHuman | 108 / 120 | **90.0%** `[83.3%, 94.2%]` | **1.10** | 0.48 |
+| **Seen Maps (6p FFA)** | Seen (4) | FrontWars | All 5 Experts | 101 / 120 | **84.2%** `[76.6%, 89.6%]` | **1.20** | 2.38 |
+| **4p FFA vs GoodHumans** | Untouched Test | FrontWars | 3 GoodHumans | 99 / 120 | **82.5%** `[74.7%, 88.3%]` | **1.27** | 0.92 |
+| **6p FFA vs GoodHumans** | Untouched Test | FrontWars | 5 GoodHumans | 97 / 120 | **80.8%** `[72.9%, 86.9%]` | **1.47** | 1.34 |
+| **6p FFA vs GoodHumans** | **Locked New4** | FrontWars | 5 GoodHumans | 94 / 120 | **78.3%** `[70.1%, 84.8%]` | **1.73** | 1.44 |
+| **6p FFA vs +15% Buffed** | Untouched Test | FrontWars | All 5 Experts (+15% stats) | 56 / 120 | **46.7%** `[38.0%, 55.6%]` | **1.86** | 1.73 |
+| **6p FFA vs +20% Buffed** | Untouched Test | FrontWars | All 5 Experts (+20% stats) | 48 / 120 | **40.0%** `[31.7%, 48.9%]` | **1.97** | 1.27 |
+| **4p FFA vs Experts** | Untouched Test | OpenFrontIO | 3 Experts | 102 / 120 | **85.0%** `[77.5%, 90.3%]` | **1.18** | 0.27 |
+| **6p FFA vs All 5 Experts** | **Locked New4** | OpenFrontIO | All 5 Experts | 100 / 120 | **83.3%** `[75.7%, 88.9%]` | **1.21** | 0.61 |
+| **6p FFA vs All 5 Experts** | Untouched Test | OpenFrontIO | All 5 Experts | 89 / 120 | **74.2%** `[65.7%, 81.2%]` | **1.38** | 0.75 |
 
-> On held-out validation maps (`europe`, `britannia`, `africa`), the same converged checkpoint scores **100.0% (60/60)** in 1v1 vs Experts, **98.3% (59/60)** in 4p FFA vs Experts, and **96.7% (58/60)** in 1v1 vs GoodHuman.
+> Compared to our initial v3 release, v4 + `StartLocationNet v4` improved untouched 6p FFA vs All 5 Experts from `78.3%` → **`90.8%`** (**`94.2%`** on strictly locked maps), 6p FFA vs GoodHumans from `60.0%` → **`80.8%`**, +15% Buffed Experts from `31.7%` → **`46.7%`**, +20% Buffed Experts from `20.0%` → **`40.0%`** (**2× higher**), and OpenFrontIO 4p FFA vs Experts from `65.0%` → **`85.0%`**.
 
 ---
 
@@ -112,11 +116,14 @@ cargo test --release --workspace --exclude front-sim-py
 cargo build --release -p front-sim --bin front_sim_parity
 (cd vendor/OpenFrontIO && npx tsx ../../parity/verify_ts_rust_parity.ts)
 
-# 3. Live Private-Lobby Invite-Code End-to-End Test (boots real cluster server, joins by code, plays live!)
+# 3. Single-Port Gateway + FrontWars Ruleset + 1-Click AI + Rematch/Multi-AI E2E Test
 cargo build --release -p front-live-client
+(cd vendor/OpenFrontIO && npx tsx ../../server/test_gateway_e2e.ts)
+
+# 4. Live Private-Lobby CLI Invite-Code End-to-End Test (boots real cluster server, joins by code, plays live!)
 (cd vendor/OpenFrontIO && npx tsx ../../server/run_e2e_test.ts)
 
-# 4. PyTorch <-> Pure-Rust numerical equivalence (< 1e-4) & vectorized env tests
+# 5. PyTorch <-> Pure-Rust numerical equivalence (< 1e-4) & vectorized env tests
 pytest -v tests/test_equivalence_and_env.py
 ```
 
