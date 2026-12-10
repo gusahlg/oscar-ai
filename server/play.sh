@@ -197,6 +197,12 @@ elif [[ "$TUNNEL_MODE" == "tailscale" ]]; then
   fi
 fi
 
+if [[ "$PUBLIC_URL" == https://* ]]; then
+  curl -sf -X POST "http://127.0.0.1:$PORT/oscar-ai/public-url" \
+    -H "Content-Type: application/json" \
+    -d "{\"url\":\"$PUBLIC_URL\"}" >/dev/null 2>&1 || true
+fi
+
 echo ""
 echo "========================================================================"
 echo "  OSCAR-AI PRIVATE MULTIPLAYER SERVER IS LIVE!  (Ruleset: $RULESET)"

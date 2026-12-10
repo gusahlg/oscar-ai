@@ -56,6 +56,7 @@ interface ActiveAi {
 }
 
 const args = parseArgs();
+let dynamicPublicUrl = args.publicUrl;
 const activeAis = new Map<number, ActiveAi>();
 let nextAiId = 1;
 let lastLobbyCode = "";
@@ -172,10 +173,17 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
       } else if (line.includes("GAME_OVER")) {
         entry.telemetry = "Match finished";
       } else {
-        const m = line.match(/land=([0-9.]+)%.*avgMs=([0-9.]+)/);
+        const m = line.match(/land=([0-9.]+)%.*troops=(\d+).*gold=(\d+).*avgMs=([0-9.]+)/);
         if (m) {
           entry.status = "running";
-          entry.telemetry = `Playing (${m[1]}% land • ${m[2]}ms)`;
+          const kTroops = Math.round(Number(m[2]) / 1000);
+          entry.telemetry = `${m[1]}% land • ${kTroops}k • ${m[4]}ms`;
+        } else {
+          const m2 = line.match(/land=([0-9.]+)%.*avgMs=([0-9.]+)/);
+          if (m2) {
+            entry.status = "running";
+            entry.telemetry = `${m2[1]}% land • ${m2[2]}ms`;
+          }
         }
       }
       process.stdout.write(`[AI:${name}] ${line}\n`);
@@ -274,6 +282,7 @@ ${fwFlag}
     const statusEl = panel.querySelector("#oscar-status");
     let open = false;
     let latestLobbyPath = "";
+    let serverPublicUrl = "";
 
     function setOpen(v) {
       open = v;
@@ -283,6 +292,17 @@ ${fwFlag}
     pill.onclick = () => setOpen(!open);
     panel.querySelector("#oscar-close").onclick = () => setOpen(false);
 
+    async function stopSingleAi(id) {
+      try {
+        await fetch("/oscar-ai/stop", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id }),
+        });
+        refreshStatus();
+      } catch (e) {}
+    }
+
     async function refreshStatus() {
       try {
         const urlCode = detectCodeFromUrl();
@@ -290,6 +310,7 @@ ${fwFlag}
         const data = await r.json();
         const detected = urlCode || data.lastLobbyCode || "";
         latestLobbyPath = data.lastLobbyPath || (urlCode ? window.location.pathname : "");
+        serverPublicUrl = (data.publicUrl || "").replace(/\\/+$/, "");
         if (detected && !codeInput.matches(":focus")) {
           codeInput.value = detected;
         }
@@ -298,7 +319,19 @@ ${fwFlag}
         if (live.length === 0) {
           statusEl.textContent = detected ? \`Ready to join lobby \${detected}\` : "Click 'Create Lobby' in the game first.";
         } else {
-          statusEl.innerHTML = live.map(a => \`<div>• <b>\${a.name}</b> [\${a.code}] — \${a.telemetry || a.status}</div>\`).join("");
+          statusEl.innerHTML = live.map(a => {
+            const dot = a.status === "running" ? "#22c55e" : a.status === "lobby" ? "#38bdf8" : "#f59e0b";
+            return \`<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:2px;">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+                <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:\${dot};margin-right:4px;"></span>
+                <b>\${a.name}</b> — \${a.telemetry || a.status}
+              </span>
+              <button data-stop-id="\${a.id}" title="Remove \${a.name}" style="background:none;border:none;color:#f87171;cursor:pointer;font-size:12px;padding:0 3px;">✕</button>
+            </div>\`;
+          }).join("");
+          statusEl.querySelectorAll("button[data-stop-id]").forEach(btn => {
+            btn.onclick = () => stopSingleAi(Number(btn.getAttribute("data-stop-id")));
+          });
         }
       } catch (e) {}
     }
@@ -332,14 +365,18 @@ ${fwFlag}
     };
     panel.querySelector("#oscar-copy").onclick = async () => {
       const code = (codeInput.value || detectCodeFromUrl()).trim();
-      let link = window.location.href;
+      const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+      const baseOrigin = (isLocal && serverPublicUrl && serverPublicUrl.startsWith("https://"))
+        ? serverPublicUrl
+        : window.location.origin;
+      let link = baseOrigin + window.location.pathname + window.location.search + window.location.hash;
       if (code) {
         if (window.location.pathname.includes("/game/" + code)) {
-          link = window.location.href;
+          link = baseOrigin + window.location.pathname;
         } else if (latestLobbyPath && latestLobbyPath.includes(code)) {
-          link = \`\${window.location.origin}\${latestLobbyPath}\`;
+          link = \`\${baseOrigin}\${latestLobbyPath}\`;
         } else {
-          link = \`\${window.location.origin}/game/\${code}\`;
+          link = \`\${baseOrigin}/game/\${code}\`;
         }
       }
       try {
@@ -412,7 +449,7 @@ const server = http.createServer(async (req, res) => {
         ruleset: args.ruleset,
         lastLobbyCode,
         lastLobbyPath,
-        publicUrl: args.publicUrl,
+        publicUrl: dynamicPublicUrl,
         activeAIs: [...activeAis.values()].map(({ proc: _p, ...rest }) => rest),
       }),
     );
@@ -453,6 +490,28 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (pathname === "/oscar-ai/public-url" && req.method === "POST") {
+    const remote = req.socket.remoteAddress || "";
+    const isLoopback = remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+    if (!isLoopback) {
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "loopback only" }));
+      return;
+    }
+    try {
+      const body = await readJsonBody(req);
+      if (typeof body.url === "string" && /^https?:\/\/[A-Za-z0-9._:-]+$/.test(body.url.trim())) {
+        dynamicPublicUrl = body.url.trim();
+        console.log(`[gateway] Registered public tunnel URL: ${dynamicPublicUrl}`);
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, publicUrl: dynamicPublicUrl }));
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid json" }));
+    }
+    return;
+  }
   if (pathname === "/cosmetics.json" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" });
     res.end("{}");

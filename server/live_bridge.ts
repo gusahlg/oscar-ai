@@ -235,6 +235,7 @@ export class LiveBridgeSession {
   private prevGold = new Map<string, bigint>();
   private earnedGold = new Map<string, bigint>();
   private recheckedMidSpawn = false;
+  private lastSpawnQueryTick = -100;
   public stats: BridgeStats = {
     validated: 0,
     snapped: 0,
@@ -250,6 +251,7 @@ export class LiveBridgeSession {
     this.prevGold.clear();
     this.earnedGold.clear();
     this.recheckedMidSpawn = false;
+    this.lastSpawnQueryTick = -100;
     this.stats = { validated: 0, snapped: 0, dropped: 0, droppedReasons: {} };
   }
 
@@ -290,13 +292,18 @@ export class LiveBridgeSession {
     if (!game.inSpawnPhase()) return { query: false, forcePick: false };
     const hasSpawned = Boolean(me && me.hasSpawned());
     if (!hasSpawned) {
-      // Query immediately on tick 1 and retry every 6 ticks if not yet confirmed spawned
-      return { query: tick <= 2 || tick % 6 === 0, forcePick: true };
+      // Wait at least 5 ticks after sending a spawn intent so in-flight spawn executes before retrying!
+      if (tick - this.lastSpawnQueryTick >= 5) {
+        this.lastSpawnQueryTick = tick;
+        return { query: true, forcePick: true };
+      }
+      return { query: false, forcePick: false };
     }
     const spawnTurns = game.config().numSpawnPhaseTurns?.() ?? 120;
     const midTick = Math.max(15, Math.floor(spawnTurns * 0.5));
-    if (!this.recheckedMidSpawn && tick >= midTick && tick < spawnTurns - 10) {
+    if (!this.recheckedMidSpawn && spawnTurns >= 30 && tick >= midTick && tick < spawnTurns - 10) {
       this.recheckedMidSpawn = true;
+      this.lastSpawnQueryTick = tick;
       return { query: true, forcePick: true };
     }
     return { query: false, forcePick: false };

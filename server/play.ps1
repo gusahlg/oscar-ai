@@ -262,6 +262,13 @@ try {
         }
     }
 
+    if ($PublicUrl -like "https://*") {
+        try {
+            $pubBody = (@{ url = $PublicUrl } | ConvertTo-Json -Compress)
+            Invoke-RestMethod -Uri "http://127.0.0.1:$Port/oscar-ai/public-url" -Method Post -ContentType "application/json" -Body $pubBody -TimeoutSec 3 | Out-Null
+        } catch {}
+    }
+
     Write-Host ""
     Write-Host "========================================================================"
     Write-Host "  OSCAR-AI PRIVATE MULTIPLAYER SERVER IS LIVE!  (Ruleset: $Ruleset)"

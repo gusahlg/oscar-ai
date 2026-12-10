@@ -98,6 +98,7 @@ async function main() {
 
   // Non-blocking async inference control: lockstep turns NEVER stall behind Rust IPC!
   let brainInFlight = false;
+  let lastDecisionTick = -100;
   let totalInferMs = 0;
   let inferCalls = 0;
 
@@ -139,8 +140,9 @@ async function main() {
       if (!sp.query) return;
       forceSpawnPick = sp.forcePick;
     } else {
-      if (tick % opts.decisionTicks !== 0) return;
+      if (tick - lastDecisionTick < opts.decisionTicks) return;
       if (!me || !me.isAlive()) return;
+      lastDecisionTick = tick;
     }
 
     // Build incremental delta snapshot synchronously (<0.2ms!) on the lockstep thread, then infer asynchronously!
@@ -156,7 +158,8 @@ async function main() {
         if (!runner || !resp || !Array.isArray(resp.intents) || resp.intents.length === 0) return;
         const curGame: any = runner.game;
         const age = curGame.ticks() - tick;
-        if (age > 10) return; // Discard stale decision if laptop briefly paused
+        const isSpawnResp = resp.intents.some((it: any) => it?.kind === "Spawn");
+        if (!isSpawnResp && age > 15) return; // Discard stale combat decision if laptop briefly paused (never drop spawn!)
         const curMe = myClientID ? curGame.playerByClientID(myClientID) : null;
         const validated = bridge.validateAndMapIntents(resp.intents, curGame, curMe);
         for (const ofIntent of validated) {
@@ -215,6 +218,7 @@ async function main() {
             );
 
             bridge.reset();
+            lastDecisionTick = -100;
             const { mapDir, variant, files } = loadMapFiles(
               gsi.config.gameMap,
               gsi.config.gameMapSize ?? GameMapSize.Normal,
