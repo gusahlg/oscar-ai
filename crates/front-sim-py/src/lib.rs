@@ -413,20 +413,33 @@ impl SingleEnv {
                     }
                 });
 
-            // Decisive Conquest Utility: TRUE CONQUEST (hitting 72%/80% win threshold) pays +2.40..+2.75.
-            // On Crowded/Friends lobbies, passively stalling to a timeout #1 pays only +0.30 (vs +1.00 on 1v1/4p/6p),
-            // creating huge gradient pressure to break mid/late stalemates and close real 72%/80% conquests!
+            // Calibrated Conquest & Crowded Dominance Utility:
+            // - TRUE CONQUEST (hitting 72%/80% win threshold) pays +3.00..+3.40 (huge closing incentive!)
+            // - Crowded/Friends #1 timeout pays +1.10 + 0.80 * land_prog (+1.25 at 15% land -> +1.85 at 65% land),
+            //   keeping full PPO gradient weight on Hard/Impossible Crowded/Friends lobbies while still paying
+            //   a massive +1.30..+1.70 bonus for pushing across the 72%/80% conquest finish line!
+            // - Standard 1v1/4p/6p suites keep +1.00 timeout / +2.40..+2.75 conquest cleanly.
             if won {
-                if conquest {
-                    let speed = 1.0
-                        - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32)
-                            .clamp(0.0, 1.0);
-                    reward += 2.40 + 0.35 * speed;
-                } else if matches!(
+                let speed = 1.0
+                    - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32)
+                        .clamp(0.0, 1.0);
+                if matches!(
                     self.lobby_family,
                     LobbyFamily::CrowdedNations | LobbyFamily::FriendsAndNations
                 ) {
-                    reward += 0.30;
+                    if conquest {
+                        reward += 3.00 + 0.40 * speed;
+                    } else {
+                        let non_fallout = self.sim.non_fallout_land().max(1) as f32;
+                        let win_frac = (self.sim.config.win_threshold_tenths as f32 / 1000.0).max(0.1);
+                        let land_prog = ((self.sim.players[self.agent_id as usize].num_tiles_owned as f32)
+                            / non_fallout
+                            / win_frac)
+                            .clamp(0.0, 1.0);
+                        reward += 1.10 + 0.80 * land_prog;
+                    }
+                } else if conquest {
+                    reward += 2.40 + 0.35 * speed;
                 } else {
                     reward += 1.00;
                 }

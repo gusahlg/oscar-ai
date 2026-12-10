@@ -609,6 +609,10 @@ export class LiveBridgeSession {
     let remainingTroops = me ? Math.floor(Number(me.troops())) : 0;
     let pendingBoats = 0;
     const brokenThisBatch = new Set<string>();
+    const requestedThisBatch = new Set<string>();
+    const pendingOutgoingAllies = new Set<string>(
+      me ? (me.outgoingAllianceRequests?.() ?? []).map((r: any) => r.recipient().id()) : [],
+    );
 
     const unitCost = (ut: UnitType): bigint => {
       if (!me) return 0n;
@@ -678,6 +682,7 @@ export class LiveBridgeSession {
             this.recordDrop("ally_cannot_send");
             continue;
           }
+          requestedThisBatch.add(wi.recipient);
           this.stats.validated++;
           out.push({ type: "allianceRequest", recipient: wi.recipient });
           break;
@@ -797,9 +802,13 @@ export class LiveBridgeSession {
             this.stats.validated++;
             out.push({ type: "attack", targetID: null, troops });
           } else {
-            if (brokenThisBatch.has(wi.target_id)) {
-              // BreakAlliance executes in tick(), Attack checks isFriendly in init() — wait 1 tick!
-              this.recordDrop("atk_same_tick_as_break");
+            if (
+              brokenThisBatch.has(wi.target_id) ||
+              requestedThisBatch.has(wi.target_id) ||
+              pendingOutgoingAllies.has(wi.target_id)
+            ) {
+              // Avoid same-tick BreakAlliance/AllianceRequest acceptance races!
+              this.recordDrop("atk_alliance_race");
               continue;
             }
             if (!game.hasPlayer(wi.target_id)) {
@@ -838,7 +847,13 @@ export class LiveBridgeSession {
             continue;
           }
           if (targetOwner?.isPlayer?.()) {
-            if (brokenThisBatch.has(targetOwner.id()) || !me.canAttackPlayer(targetOwner)) {
+            const tid = targetOwner.id();
+            if (
+              brokenThisBatch.has(tid) ||
+              requestedThisBatch.has(tid) ||
+              pendingOutgoingAllies.has(tid) ||
+              !me.canAttackPlayer(targetOwner)
+            ) {
               this.recordDrop("boat_illegal_target");
               continue;
             }
