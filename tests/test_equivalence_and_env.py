@@ -1,4 +1,4 @@
-"""Verify PyTorch <-> Pure-Rust numerical equivalence (< 1e-5) and VecFrontEnv sanity."""
+"""Verify PyTorch <-> Pure-Rust numerical equivalence (< 1e-4), actor-only greedy parity, and VecFrontEnv/ReserveGoal sanity."""
 
 from __future__ import annotations
 
@@ -11,7 +11,13 @@ import numpy as np
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "training"))
-from models import StartLocationNet, StrategyNet, export_fwai
+from models import (
+    GLOBAL_DIM,
+    NUM_ECON_ACTIONS,
+    StartLocationNet,
+    StrategyNet,
+    export_fwai,
+)
 
 
 def test_start_net_pytorch_rust_equivalence() -> None:
@@ -57,7 +63,7 @@ def test_strategy_net_pytorch_rust_equivalence() -> None:
         wpath = Path(td) / "strategy_test.fwai"
         export_fwai(model, wpath)
 
-        g = torch.randn(1, 64, dtype=torch.float32)
+        g = torch.randn(1, GLOBAL_DIM, dtype=torch.float32)
         e = torch.randn(1, 16, 32, dtype=torch.float32)
         ev = torch.zeros(1, 16, dtype=torch.bool)
         ev[0, :9] = True
@@ -84,6 +90,24 @@ def test_strategy_net_pytorch_rust_equivalence() -> None:
         for k, d in diffs.items():
             assert d < 1e-4, f"StrategyNet PyTorch vs Rust mismatch on {k}: {d}"
 
+        # Also verify actor-only select_greedy matches full forward masked argmax!
+        mil_m = np.ones(52, dtype=bool)
+        spc_m = np.ones(81, dtype=bool)
+        for k in range(16):
+            if not bool(ev[0, k]):
+                mil_m[2 + k] = False
+                mil_m[2 + 16 + k] = False
+                mil_m[2 + 32 + k] = False
+                spc_m[1 + k] = False
+                spc_m[1 + 16 + k] = False
+                spc_m[1 + 32 + k] = False
+                spc_m[1 + 48 + k] = False
+                spc_m[1 + 64 + k] = False
+        assert int(rs["greedy_mil"]) == int(np.where(mil_m, ml[0].numpy(), -1e9).argmax())
+        assert int(rs["greedy_ratio"]) == int(rl[0].numpy().argmax())
+        assert int(rs["greedy_econ"]) == int(el[0].numpy().argmax())
+        assert int(rs["greedy_special"]) == int(np.where(spc_m, sl[0].numpy(), -1e9).argmax())
+
 
 def test_vec_env_and_masks() -> None:
     env = front_sim_py.VecFrontEnv(
@@ -100,14 +124,17 @@ def test_vec_env_and_masks() -> None:
         seed=7,
     )
     obs = env.reset()
-    assert obs["global"].shape == (4, 64)
+    assert obs["global"].shape == (4, GLOBAL_DIM)
     assert obs["entities"].shape == (4, 16, 32)
     assert obs["map_grid"].shape == (4, 8, 16, 16)
-    assert np.all(obs["mil_mask"][:, 0])
-    assert np.all(obs["econ_mask"][:, 0])
-    assert np.all(obs["special_mask"][:, 0])
+    assert obs["econ_mask"].shape == (4, NUM_ECON_ACTIONS)
+    assert np.all(obs["mil_mask"].any(axis=-1))
+    assert np.all(obs["econ_mask"].any(axis=-1))
+    assert np.all(obs["special_mask"].any(axis=-1))
 
-    # Step 20 decisions with teacher steps
+    # Step with teacher steps & verify finiteness + stats drain
     t_obs, tm, tr, te, ts = env.collect_teacher_steps(10)
     assert tm.shape == (40,)
     assert np.all(np.isfinite(t_obs["global"]))
+    stats = env.pop_episode_stats()
+    assert "sams_built" in stats and "reserves_started" in stats

@@ -141,19 +141,65 @@ fn find_best_cluster_upgrade(sim: &GameSim, pid: PlayerId, ut: UnitType) -> Opti
     best.map(|(_, id)| id).or_else(|| find_upgradable_structure(sim, pid, ut))
 }
 
-/// Translates a high-level `StrategyDecision` into exact, conflict-free `GameAction`s
-/// with explicit gold reservation (Special nukes execute before Economy builds) and
-/// conflict prevention (never attack & ally the same player on the same tick!).
+/// Pick the highest-value ready SAM Launcher to upgrade (multi-shot capacity against 5-opponent nuke spam
+/// AND expanded interception radius in OpenFrontIO!). Prefers the SAM shielding the most economic value.
+fn find_best_sam_upgrade(sim: &GameSim, pid: PlayerId) -> Option<u32> {
+    let mut best: Option<(f64, u32)> = None;
+    for s in &sim.structures {
+        if !s.is_ready() || s.owner != pid || s.unit_type != UnitType::SAMLauncher {
+            continue;
+        }
+        let r = sim
+            .map
+            .scaled_radius(front_sim::rules::sam_range_full(sim.config.ruleset, s.level));
+        let r2 = (r * r) as i64;
+        let mut protected_val = 0.0f64;
+        for other in &sim.structures {
+            if other.alive && other.owner == pid && sim.map.dist_sq(s.tile, other.tile) <= r2 {
+                protected_val += match other.unit_type {
+                    UnitType::City => 3.0 * (other.level as f64),
+                    UnitType::MissileSilo => 3.5 * (other.level as f64),
+                    UnitType::Factory | UnitType::Port => 2.0 * (other.level as f64),
+                    _ => 0.0,
+                };
+            }
+        }
+        // Balance high protected value with spreading upgrades across key SAMs
+        let score = protected_val / (s.level as f64).powf(0.45);
+        if best.map_or(true, |(bs, _)| score > bs) {
+            best = Some((score, s.id));
+        }
+    }
+    best.map(|(_, id)| id)
+        .or_else(|| find_upgradable_structure(sim, pid, UnitType::SAMLauncher))
+}
+
+/// Stateless compatibility wrapper for `execute_strategy_decision_with_state`.
 pub fn execute_strategy_decision(
     sim: &mut GameSim,
     pid: PlayerId,
     obs: &StrategyObs,
     dec: StrategyDecision,
 ) -> Vec<GameAction> {
+    let mut dummy = AgentRuntimeState::default();
+    execute_strategy_decision_with_state(sim, pid, obs, dec, &mut dummy)
+}
+
+/// Translates a high-level `StrategyDecision` into exact, conflict-free `GameAction`s
+/// with persistent `ReserveGoal` management, shared-budget enforcement, and conflict prevention!
+pub fn execute_strategy_decision_with_state(
+    sim: &mut GameSim,
+    pid: PlayerId,
+    obs: &StrategyObs,
+    dec: StrategyDecision,
+    state: &mut AgentRuntimeState,
+) -> Vec<GameAction> {
     let mut executed = Vec::new();
     if sim.done || sim.spawn_phase_active || !sim.players[pid as usize].alive {
         return executed;
     }
+
+    let mut fired_reserved_nuke = false;
 
     // Determine military target entity (if attacking) to avoid simultaneous attack+ally conflict
     let mil_attack_target: Option<PlayerId> = if dec.mil_action >= 2 && dec.mil_action < 2 + MAX_ENTITIES * 3 {
@@ -176,7 +222,7 @@ pub fn execute_strategy_decision(
             let target_id = obs.entity_ids[slot];
             match kind {
                 0 => {
-                    // Atom Bomb: if we already have >= 5M gold or enemy has SAMs (SAM-baiting!), hit their densest core;
+                    // Atom Bomb: if we already have >= 5M gold (SAM-baiting!), hit their densest core;
                     // otherwise pick highest-value un-SAM'd cluster!
                     let bait_mode = sim.players[pid as usize].gold >= sim.unit_cost(pid, UnitType::HydrogenBomb);
                     let target_tile = if bait_mode {
@@ -196,12 +242,10 @@ pub fn execute_strategy_decision(
                     }
                 }
                 1 => {
-                    // Hydrogen Bomb: if target's SAMs are currently on cooldown OR our bait nuke is flying at this target,
-                    // hit their densest core directly; otherwise target best un-SAM'd cluster!
-                    let sam_on_cd_or_bait = obs.entities[slot][30] > 0.45
-                        || obs.entities[slot][31] > 0.5
-                        || sim.nukes.iter().any(|n| n.alive && n.owner == pid && sim.owner(n.dst_tile) == target_id);
-                    let target_tile = if sam_on_cd_or_bait {
+                    // Hydrogen Bomb: only target densest core directly if enemy SAMs are ACTUALLY on cooldown!
+                    // Otherwise target best un-SAM'd cluster so we don't feed a 5M H-Bomb into a ready SAM!
+                    let sam_on_cd = obs.entities[slot][30] > 0.45;
+                    let target_tile = if sam_on_cd {
                         find_densest_enemy_core(sim, pid, target_id)
                     } else {
                         find_best_nuke_target(sim, pid, Some(target_id), true)
@@ -214,6 +258,11 @@ pub fn execute_strategy_decision(
                         };
                         if sim.apply_action(pid, a.clone()) {
                             executed.push(a);
+                            state.hydro_fired += 1;
+                            if state.reserve_goal == ReserveGoal::Hydro {
+                                state.complete_reserve();
+                                fired_reserved_nuke = true;
+                            }
                         }
                     }
                 }
@@ -226,6 +275,11 @@ pub fn execute_strategy_decision(
                         };
                         if sim.apply_action(pid, a.clone()) {
                             executed.push(a);
+                            state.mirv_fired += 1;
+                            if state.reserve_goal == ReserveGoal::MIRV {
+                                state.complete_reserve();
+                                fired_reserved_nuke = true;
+                            }
                         }
                     }
                 }
@@ -250,92 +304,128 @@ pub fn execute_strategy_decision(
         }
     }
 
-    // 2. Economy Head (checks remaining gold after Special head; auto-upgrades if 15-tile spacing full!)
-    if dec.econ_action > 0 && obs.econ_mask[dec.econ_action] {
-        let econ_act = match dec.econ_action {
-            1 => find_best_hub_interior_tile(sim, pid)
-                .map(|tile| GameAction::BuildUnit { unit_type: UnitType::City, tile })
-                .or_else(|| {
-                    find_best_cluster_upgrade(sim, pid, UnitType::City)
-                        .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                }),
-            2 => find_best_cluster_upgrade(sim, pid, UnitType::City)
-                .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
-            3 => find_best_port_tile(sim, pid)
-                .map(|tile| GameAction::BuildUnit { unit_type: UnitType::Port, tile })
-                .or_else(|| {
-                    find_best_cluster_upgrade(sim, pid, UnitType::Port)
-                        .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                }),
-            4 => find_best_cluster_upgrade(sim, pid, UnitType::Port)
-                .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
-            5 => find_best_factory_tile(sim, pid)
-                .map(|tile| GameAction::BuildUnit { unit_type: UnitType::Factory, tile })
-                .or_else(|| {
-                    find_best_cluster_upgrade(sim, pid, UnitType::Factory)
-                        .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                }),
-            6 => find_best_cluster_upgrade(sim, pid, UnitType::Factory)
-                .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
-            7 => find_best_defense_post_tile(sim, pid)
-                .map(|tile| GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile }),
-            8 => {
-                // Build new Silo if < 2, else upgrade existing or build new
-                let silos = sim.players[pid as usize].owned_count(UnitType::MissileSilo);
-                if silos < 2 {
-                    find_best_hub_interior_tile(sim, pid)
-                        .map(|tile| GameAction::BuildUnit { unit_type: UnitType::MissileSilo, tile })
-                        .or_else(|| {
-                            find_upgradable_structure(sim, pid, UnitType::MissileSilo)
-                                .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                        })
-                } else {
-                    find_upgradable_structure(sim, pid, UnitType::MissileSilo)
-                        .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                        .or_else(|| {
-                            find_best_hub_interior_tile(sim, pid).map(|tile| GameAction::BuildUnit {
-                                unit_type: UnitType::MissileSilo,
-                                tile,
-                            })
-                        })
+    // 2. Economy Head (immediate builds/upgrades + persistent ReserveGoal intents!)
+    if obs.econ_mask[dec.econ_action] {
+        match dec.econ_action {
+            0 => {
+                // SaveGold / Keep active ReserveGoal
+                if state.reserve_goal != ReserveGoal::None && !fired_reserved_nuke {
+                    state.reserve_decisions_held = state.reserve_decisions_held.saturating_add(1);
+                    if matches!(state.reserve_goal, ReserveGoal::Hydro | ReserveGoal::MIRV) {
+                        let target_cost = state.target_cost(sim, pid);
+                        if sim.players[pid as usize].gold >= target_cost {
+                            state.reserve_ready_ticks = state.reserve_ready_ticks.saturating_add(1);
+                        }
+                    }
                 }
             }
-            9 => {
-                // Build new SAM if uncovered structures exist, else upgrade existing SAM (OpenFront range boost!)
-                let sams = sim.players[pid as usize].owned_count(UnitType::SAMLauncher);
-                if sams < 3 {
-                    find_best_sam_tile(sim, pid)
-                        .map(|tile| GameAction::BuildUnit { unit_type: UnitType::SAMLauncher, tile })
-                        .or_else(|| {
-                            find_upgradable_structure(sim, pid, UnitType::SAMLauncher)
-                                .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                        })
+            12 => {
+                // Initiate ReserveHydrogenBomb
+                state.start_reserve(ReserveGoal::Hydro, sim.tick);
+            }
+            13 => {
+                // Initiate ReserveMIRV
+                state.start_reserve(ReserveGoal::MIRV, sim.tick);
+            }
+            14 => {
+                // Cancel active ReserveGoal
+                state.cancel_reserve();
+            }
+            _ => {
+                let gold_now = sim.players[pid as usize].gold;
+                let silo_cost = sim.unit_cost(pid, UnitType::MissileSilo);
+                let sam_cost = sim.unit_cost(pid, UnitType::SAMLauncher);
+
+                if dec.econ_action == 8 && gold_now < silo_cost {
+                    state.start_reserve(ReserveGoal::Silo, sim.tick);
+                } else if dec.econ_action == 9 && gold_now < sam_cost {
+                    state.start_reserve(ReserveGoal::SAM, sim.tick);
                 } else {
-                    find_upgradable_structure(sim, pid, UnitType::SAMLauncher)
-                        .map(|unit_id| GameAction::UpgradeStructure { unit_id })
-                        .or_else(|| {
-                            find_best_sam_tile(sim, pid).map(|tile| GameAction::BuildUnit {
-                                unit_type: UnitType::SAMLauncher,
-                                tile,
-                            })
-                        })
+                    let econ_act = match dec.econ_action {
+                        1 => find_best_hub_interior_tile(sim, pid)
+                            .map(|tile| GameAction::BuildUnit { unit_type: UnitType::City, tile })
+                            .or_else(|| {
+                                find_best_cluster_upgrade(sim, pid, UnitType::City)
+                                    .map(|unit_id| GameAction::UpgradeStructure { unit_id })
+                            }),
+                        2 => find_best_cluster_upgrade(sim, pid, UnitType::City)
+                            .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
+                        3 => find_best_port_tile(sim, pid)
+                            .map(|tile| GameAction::BuildUnit { unit_type: UnitType::Port, tile })
+                            .or_else(|| {
+                                find_best_cluster_upgrade(sim, pid, UnitType::Port)
+                                    .map(|unit_id| GameAction::UpgradeStructure { unit_id })
+                            }),
+                        4 => find_best_cluster_upgrade(sim, pid, UnitType::Port)
+                            .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
+                        5 => find_best_factory_tile(sim, pid)
+                            .map(|tile| GameAction::BuildUnit { unit_type: UnitType::Factory, tile })
+                            .or_else(|| {
+                                find_best_cluster_upgrade(sim, pid, UnitType::Factory)
+                                    .map(|unit_id| GameAction::UpgradeStructure { unit_id })
+                            }),
+                        6 => find_best_cluster_upgrade(sim, pid, UnitType::Factory)
+                            .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
+                        7 => find_best_defense_post_tile(sim, pid)
+                            .map(|tile| GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile }),
+                        8 => {
+                            let silos = sim.players[pid as usize].owned_count(UnitType::MissileSilo);
+                            if silos < 2 {
+                                find_best_hub_interior_tile(sim, pid)
+                                    .map(|tile| GameAction::BuildUnit { unit_type: UnitType::MissileSilo, tile })
+                                    .or_else(|| {
+                                        find_upgradable_structure(sim, pid, UnitType::MissileSilo)
+                                            .map(|unit_id| GameAction::UpgradeStructure { unit_id })
+                                    })
+                            } else {
+                                find_upgradable_structure(sim, pid, UnitType::MissileSilo)
+                                    .map(|unit_id| GameAction::UpgradeStructure { unit_id })
+                                    .or_else(|| {
+                                        find_best_hub_interior_tile(sim, pid).map(|tile| GameAction::BuildUnit {
+                                            unit_type: UnitType::MissileSilo,
+                                            tile,
+                                        })
+                                    })
+                            }
+                        }
+                        9 => {
+                            // ALWAYS prioritize placing a NEW SAM covering uncovered economic value (never blocked at count>=3!)
+                            find_best_sam_tile(sim, pid)
+                                .map(|tile| GameAction::BuildUnit { unit_type: UnitType::SAMLauncher, tile })
+                                .or_else(|| {
+                                    find_best_sam_upgrade(sim, pid)
+                                        .map(|unit_id| GameAction::UpgradeStructure { unit_id })
+                                })
+                        }
+                        10 => sim
+                            .structures
+                            .iter()
+                            .find(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
+                            .map(|s| GameAction::BuildUnit {
+                                unit_type: UnitType::Warship,
+                                tile: s.tile,
+                            }),
+                        11 => find_best_sam_upgrade(sim, pid)
+                            .map(|unit_id| GameAction::UpgradeStructure { unit_id }),
+                        _ => None,
+                    };
+                    if let Some(a) = econ_act {
+                        if sim.apply_action(pid, a.clone()) {
+                            executed.push(a);
+                            if dec.econ_action == 8 {
+                                state.silos_built += 1;
+                                if state.reserve_goal == ReserveGoal::Silo {
+                                    state.complete_reserve();
+                                }
+                            } else if dec.econ_action == 9 || dec.econ_action == 11 {
+                                state.sams_built += 1;
+                                if state.reserve_goal == ReserveGoal::SAM {
+                                    state.complete_reserve();
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-            10 => {
-                // Build Warship near our best Port
-                sim.structures
-                    .iter()
-                    .find(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
-                    .map(|s| GameAction::BuildUnit {
-                        unit_type: UnitType::Warship,
-                        tile: s.tile,
-                    })
-            }
-            _ => None,
-        };
-        if let Some(a) = econ_act {
-            if sim.apply_action(pid, a.clone()) {
-                executed.push(a);
             }
         }
     }
@@ -458,7 +548,7 @@ pub fn execute_strategy_decision(
                     .filter(|&(&aid, _)| nbrs.contains_key(&aid) && !sim.is_allied(pid, aid))
                     .max_by(|a, b| a.1.total_cmp(b.1))
                 {
-                    let counter = (inc_t * 1.05).min(troops * ratio.max(0.35)).floor() as u64;
+                    let counter = (inc_t * 1.05).min(troops * ratio).floor() as u64;
                     if counter >= 100 {
                         let a = GameAction::Attack {
                             target: aid,
@@ -478,7 +568,8 @@ pub fn execute_strategy_decision(
 }
 
 fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) -> Option<u32> {
-    // Prefer a target shore tile far from target DefensePosts and on a shared water component
+    // Filter by target AND shared water component FIRST (guarantees small coastlines are NEVER missed!),
+    // then score up to 64 evenly sampled valid landing tiles by proximity, no DefensePost, Plains, and local land!
     let my_wcomps: std::collections::HashSet<u16> = sim
         .map
         .shore_tiles
@@ -490,25 +581,40 @@ fn find_best_naval_landing_tile(sim: &GameSim, pid: PlayerId, target: PlayerId) 
     if my_wcomps.is_empty() {
         return None;
     }
+    let valid_shores: Vec<u32> = sim
+        .map
+        .shore_tiles
+        .iter()
+        .copied()
+        .filter(|&sh| sim.owner(sh) == target && my_wcomps.contains(&sim.map.adjacent_water_comp(sh)))
+        .collect();
+    if valid_shores.is_empty() {
+        return None;
+    }
+
+    let (my_cx, my_cy) = sim.players[pid as usize].centroid();
+    let map_diag = ((sim.map.width as f64).powi(2) + (sim.map.height as f64).powi(2))
+        .sqrt()
+        .max(1.0);
     let dp_r2 = (sim.map.scaled_radius(30.0).powi(2)) as i64;
-    let step = (sim.map.shore_tiles.len() / 80).max(1);
+    let step = (valid_shores.len() / 64).max(1);
     let mut best: Option<(f64, u32)> = None;
-    for &sh in sim.map.shore_tiles.iter().step_by(step) {
-        if sim.owner(sh) != target {
-            continue;
-        }
-        if !my_wcomps.contains(&sim.map.adjacent_water_comp(sh)) {
-            continue;
-        }
-        let has_dp = sim.structures.iter().any(|s| {
-            s.is_ready() && s.owner == target && s.unit_type == UnitType::DefensePost && sim.map.dist_sq(s.tile, sh) <= dp_r2
-        });
-        let sc = if has_dp { -5.0 } else { 2.0 }
-            + match sim.map.terrain_type(sh) {
-                front_sim::TerrainType::Plains => 2.0,
-                front_sim::TerrainType::Highland => 1.0,
-                _ => 0.0,
-            };
+    for &sh in valid_shores.iter().step_by(step) {
+        let has_dp = target != 0
+            && sim.structures.iter().any(|s| {
+                s.is_ready()
+                    && s.owner == target
+                    && s.unit_type == UnitType::DefensePost
+                    && sim.map.dist_sq(s.tile, sh) <= dp_r2
+            });
+        let (sx, sy) = sim.map.coords(sh);
+        let dist_norm = (((sx as f64 - my_cx).powi(2) + (sy as f64 - my_cy).powi(2)).sqrt()) / map_diag;
+        let terrain_sc = match sim.map.terrain_type(sh) {
+            front_sim::TerrainType::Plains => 2.2,
+            front_sim::TerrainType::Highland => 1.0,
+            _ => -0.5,
+        };
+        let sc = (if has_dp { -6.0 } else { 3.0 }) + terrain_sc - dist_norm * 3.5;
         if best.map_or(true, |(bs, _)| sc > bs) {
             best = Some((sc, sh));
         }
@@ -555,8 +661,13 @@ impl FrontAiAgent {
         }
     }
 
-    pub fn decide(&self, sim: &GameSim, pid: PlayerId) -> (StrategyObs, StrategyDecision) {
-        let obs = extract_strategy_obs(sim, pid);
+    pub fn decide_with_state(
+        &self,
+        sim: &GameSim,
+        pid: PlayerId,
+        state: &mut AgentRuntimeState,
+    ) -> (StrategyObs, StrategyDecision) {
+        let obs = extract_strategy_obs_with_state(sim, pid, state);
         let dec = if let Some(ref net) = self.strategy_net {
             net.select_greedy(&obs)
         } else {
@@ -565,7 +676,17 @@ impl FrontAiAgent {
         (obs, dec)
     }
 
-    pub fn step(&self, sim: &mut GameSim, pid: PlayerId) -> Vec<GameAction> {
+    pub fn decide(&self, sim: &GameSim, pid: PlayerId) -> (StrategyObs, StrategyDecision) {
+        let mut dummy = AgentRuntimeState::default();
+        self.decide_with_state(sim, pid, &mut dummy)
+    }
+
+    pub fn step_with_state(
+        &self,
+        sim: &mut GameSim,
+        pid: PlayerId,
+        state: &mut AgentRuntimeState,
+    ) -> Vec<GameAction> {
         if sim.done {
             return Vec::new();
         }
@@ -583,8 +704,13 @@ impl FrontAiAgent {
         if !sim.players[pid as usize].alive || sim.tick % self.decision_interval != 0 {
             return Vec::new();
         }
-        let (obs, dec) = self.decide(sim, pid);
-        execute_strategy_decision(sim, pid, &obs, dec)
+        let (obs, dec) = self.decide_with_state(sim, pid, state);
+        execute_strategy_decision_with_state(sim, pid, &obs, dec, state)
+    }
+
+    pub fn step(&self, sim: &mut GameSim, pid: PlayerId) -> Vec<GameAction> {
+        let mut dummy = AgentRuntimeState::default();
+        self.step_with_state(sim, pid, &mut dummy)
     }
 }
 
@@ -747,6 +873,10 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
 
     if need_sam_urgently && obs.econ_mask[9] {
         econ_action = 9;
+    } else if save_for_hydro && obs.econ_mask[12] {
+        econ_action = 12;
+    } else if save_for_mirv && obs.econ_mask[13] {
+        econ_action = 13;
     } else if cities >= 3 && total_in > troops * 0.30 && dps < 2 && obs.econ_mask[7] && !save_for_sam {
         econ_action = 7;
     } else if !save_for_sam && !save_for_hydro && !save_for_mirv {
@@ -956,13 +1086,13 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
     }
 
     if !obs.econ_mask[econ_action] {
-        econ_action = 0;
+        econ_action = obs.econ_mask.iter().position(|&m| m).unwrap_or(0);
     }
     if !obs.special_mask[special_action] {
-        special_action = 0;
+        special_action = obs.special_mask.iter().position(|&m| m).unwrap_or(0);
     }
     if !obs.mil_mask[mil_action] {
-        mil_action = 0;
+        mil_action = obs.mil_mask.iter().position(|&m| m).unwrap_or(0);
     }
 
     StrategyDecision {

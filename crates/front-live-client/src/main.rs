@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use front_ai_core::{
-    execute_strategy_decision, extract_start_features_from_sim, extract_strategy_obs, FrontAiAgent,
+    execute_strategy_decision_with_state, extract_start_features_from_sim, AgentRuntimeState,
+    FrontAiAgent,
 };
 use front_sim::{
     GameAction, GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType, Ruleset,
@@ -209,6 +210,7 @@ fn run_ipc_brain(
     let mut win_thresh = 720u32;
     let mut last_spawn_sent = false;
     let mut alliance_req_cooldowns: HashMap<String, u32> = HashMap::new();
+    let mut agent_state = AgentRuntimeState::default();
 
     for line_res in stdin.lock().lines() {
         let line = line_res?;
@@ -229,6 +231,7 @@ fn run_ipc_brain(
                 cached_map = Some(Arc::new(m));
                 win_thresh = win_threshold_tenths;
                 last_spawn_sent = false;
+                agent_state.reset();
                 let ack = BridgeOutMsg {
                     tick: 0,
                     intents: Vec::new(),
@@ -474,9 +477,8 @@ fn run_ipc_brain(
                     }
                 } else if let Some(pid) = my_sim_id {
                     if sim.players[pid as usize].alive {
-                        let obs = extract_strategy_obs(&sim, pid);
-                        let (_, dec) = agent.decide(&sim, pid);
-                        let acts = execute_strategy_decision(&mut sim, pid, &obs, dec);
+                        let (obs, dec) = agent.decide_with_state(&sim, pid, &mut agent_state);
+                        let acts = execute_strategy_decision_with_state(&mut sim, pid, &obs, dec, &mut agent_state);
                         for act in acts {
                             match act {
                                 GameAction::Attack { target, troops } => {
@@ -607,20 +609,21 @@ fn run_benchmark(
                 let pid = sim.add_player(format!("Bot_{}", i), PlayerType::Bot, PlayerBuffs::default());
                 bots.push(ScriptedBot::new(pid, OpponentStyle::Bot, &mut rng));
             }
+            let mut a_state = AgentRuntimeState::default();
             let spawn_rank = rng.gen_range(0..num_humans.max(1));
             for (idx, b) in bots.iter_mut().enumerate() {
                 if idx == spawn_rank {
-                    agent.step(&mut sim, aid);
+                    agent.step_with_state(&mut sim, aid, &mut a_state);
                 }
                 b.act(&mut sim);
             }
             if !sim.players[aid as usize].has_spawned {
-                agent.step(&mut sim, aid);
+                agent.step_with_state(&mut sim, aid, &mut a_state);
             }
             sim.end_spawn_phase();
 
             while !sim.done {
-                agent.step(&mut sim, aid);
+                agent.step_with_state(&mut sim, aid, &mut a_state);
                 for b in &mut bots {
                     b.act(&mut sim);
                 }

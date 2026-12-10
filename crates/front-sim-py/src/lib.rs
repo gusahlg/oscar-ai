@@ -1,15 +1,18 @@
 use front_ai_core::{
-    execute_strategy_decision, extract_start_features_from_sim, extract_strategy_obs,
-    grandmaster_teacher_decision, heuristic_score_candidates, FrontAiAgent, StartLocationNet,
-    StrategyDecision, StrategyNet, StrategyObs, ENTITY_DIM, GLOBAL_DIM, MAP_CH, MAP_GRID,
-    MAX_ENTITIES, NUM_ECON_ACTIONS, NUM_MIL_ACTIONS, NUM_RATIO_ACTIONS, NUM_SPECIAL_ACTIONS,
-    START_CANDIDATES, START_GRID, START_LOCAL_DIM, START_MAP_CH,
+    execute_strategy_decision_with_state, extract_start_features_from_sim,
+    extract_strategy_obs_with_state, grandmaster_teacher_decision, heuristic_score_candidates,
+    AgentRuntimeState, FrontAiAgent, StartLocationNet, StrategyDecision, StrategyNet, StrategyObs,
+    ENTITY_DIM, GLOBAL_DIM, MAP_CH, MAP_GRID, MAX_ENTITIES, NUM_ECON_ACTIONS, NUM_MIL_ACTIONS,
+    NUM_RATIO_ACTIONS, NUM_SPECIAL_ACTIONS, START_CANDIDATES, START_GRID, START_LOCAL_DIM,
+    START_MAP_CH,
 };
 use front_sim::{
-    GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType, Ruleset,
-    ScriptedBot, SimConfig,
+    GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType, Ruleset, ScriptedBot,
+    SimConfig, UnitType,
 };
-use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3,
+};
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -44,25 +47,36 @@ fn parse_ruleset(s: &str) -> Ruleset {
     }
 }
 
-fn load_map_pool(map_dirs: &[String], variant: &str, max_dim: Option<u32>, include_proc: usize, seed: u64) -> Vec<Arc<GameMap>> {
+fn load_map_pool(
+    map_dirs: &[String],
+    variant: &str,
+    max_dim: Option<u32>,
+    include_proc: usize,
+    seed: u64,
+) -> PyResult<Vec<Arc<GameMap>>> {
     let mut pool = Vec::new();
     for d in map_dirs {
         let p = Path::new(d);
-        if p.exists() {
-            if let Ok(m) = GameMap::load_from_dir(p, variant, max_dim) {
-                pool.push(Arc::new(m));
-            }
+        if !p.exists() {
+            return Err(PyRuntimeError::new_err(format!("Map directory does not exist: {}", d)));
         }
+        let m = GameMap::load_from_dir(p, variant, max_dim)
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to load map {}: {}", d, e)))?;
+        pool.push(Arc::new(m));
     }
     let dim_w = max_dim.unwrap_or(160).min(200);
     let dim_h = ((dim_w as f64) * 0.65).round() as u32;
     for i in 0..include_proc {
-        pool.push(Arc::new(GameMap::generate_procedural(dim_w, dim_h, seed.wrapping_add(i as u64 * 7919))));
+        pool.push(Arc::new(GameMap::generate_procedural(
+            dim_w,
+            dim_h,
+            seed.wrapping_add(i as u64 * 7919),
+        )));
     }
     if pool.is_empty() {
-        pool.push(Arc::new(GameMap::generate_procedural(dim_w, dim_h, seed)));
+        return Err(PyRuntimeError::new_err("Empty map_pool: pass valid map_dirs or include_proc > 0"));
     }
-    pool
+    Ok(pool)
 }
 
 /// Bounded potential function Φ(s) ∈ [0, 1] for Ng et al. potential-based reward shaping `γΦ(s') - Φ(s)`.
@@ -75,7 +89,6 @@ fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
     let win_frac = (sim.config.win_threshold_tenths as f64) / 1000.0;
     let land_prog = ((p.num_tiles_owned as f64) / non_fallout / win_frac).clamp(0.0, 1.0);
 
-    // Relative troop strength vs strongest opponent
     let max_enemy_troops = sim
         .players
         .iter()
@@ -85,15 +98,67 @@ fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
         .fold(1.0f64, f64::max);
     let troop_share = (p.troops / (p.troops + max_enemy_troops)).clamp(0.0, 1.0);
 
-    // Economy & air-defense progress (cities + ports + factories + SAM umbrellas + missile silos)
-    let my_econ = (p.owned_count(front_sim::UnitType::City)
-        + p.owned_count(front_sim::UnitType::Port)
-        + p.owned_count(front_sim::UnitType::Factory)
-        + p.owned_count(front_sim::UnitType::SAMLauncher).min(3) * 2
-        + p.owned_count(front_sim::UnitType::MissileSilo).min(2) * 2) as f64;
-    let econ_prog = (my_econ / 28.0).clamp(0.0, 1.0);
+    let my_econ = (p.owned_count(UnitType::City)
+        + p.owned_count(UnitType::Port)
+        + p.owned_count(UnitType::Factory)
+        + p.owned_count(UnitType::SAMLauncher).min(5) * 3
+        + p.owned_count(UnitType::MissileSilo).min(3) * 2) as f64;
+    let econ_prog = (my_econ / 60.0).clamp(0.0, 1.0);
 
     (0.60 * land_prog + 0.25 * troop_share + 0.15 * econ_prog) as f32
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct EpisodeTelemetry {
+    episodes: u64,
+    wins: u64,
+    conquest_wins: u64,
+    sams_built: u64,
+    silos_built: u64,
+    hydro_fired: u64,
+    mirv_fired: u64,
+    reserves_started: u64,
+    reserves_completed: u64,
+    reserves_cancelled: u64,
+    gh_eps: u64,
+    gh_wins: u64,
+    exp_eps: u64,
+    exp_wins: u64,
+    buff_eps: u64,
+    buff_wins: u64,
+    league_eps: u64,
+    league_wins: u64,
+}
+
+impl EpisodeTelemetry {
+    fn merge(&mut self, other: &Self) {
+        self.episodes += other.episodes;
+        self.wins += other.wins;
+        self.conquest_wins += other.conquest_wins;
+        self.sams_built += other.sams_built;
+        self.silos_built += other.silos_built;
+        self.hydro_fired += other.hydro_fired;
+        self.mirv_fired += other.mirv_fired;
+        self.reserves_started += other.reserves_started;
+        self.reserves_completed += other.reserves_completed;
+        self.reserves_cancelled += other.reserves_cancelled;
+        self.gh_eps += other.gh_eps;
+        self.gh_wins += other.gh_wins;
+        self.exp_eps += other.exp_eps;
+        self.exp_wins += other.exp_wins;
+        self.buff_eps += other.buff_eps;
+        self.buff_wins += other.buff_wins;
+        self.league_eps += other.league_eps;
+        self.league_wins += other.league_wins;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LobbyFamily {
+    GoodHuman,
+    ExpertUnbuffed,
+    ExpertBuffed,
+    LeagueMixed,
 }
 
 enum OpponentController {
@@ -101,6 +166,7 @@ enum OpponentController {
     LeaguePolicy {
         player_id: PlayerId,
         net: Arc<StrategyNet>,
+        state: AgentRuntimeState,
         cadence: u32,
         offset: u32,
     },
@@ -109,6 +175,9 @@ enum OpponentController {
 struct SingleEnv {
     sim: GameSim,
     agent_id: PlayerId,
+    agent_state: AgentRuntimeState,
+    last_obs: StrategyObs,
+    lobby_family: LobbyFamily,
     initial_humans: usize,
     opponents: Vec<OpponentController>,
     prev_potential: f32,
@@ -117,6 +186,7 @@ struct SingleEnv {
     episode_count: u64,
     last_won: bool,
     last_place: u16,
+    telemetry: EpisodeTelemetry,
 }
 
 impl SingleEnv {
@@ -135,8 +205,9 @@ impl SingleEnv {
         seed: u64,
     ) -> Self {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let (sim, agent_id, initial_humans, opponents) = build_episode(
+        let (sim, agent_id, initial_humans, opponents, lobby_family) = build_episode(
             map_pool,
+            None,
             ruleset,
             curriculum_tier,
             opponent_buff,
@@ -148,10 +219,15 @@ impl SingleEnv {
             league_nets,
             &mut rng,
         );
+        let mut agent_state = AgentRuntimeState::default();
+        let last_obs = extract_strategy_obs_with_state(&sim, agent_id, &mut agent_state);
         let prev_potential = compute_potential(&sim, agent_id);
         Self {
             sim,
             agent_id,
+            agent_state,
+            last_obs,
+            lobby_family,
             initial_humans,
             opponents,
             prev_potential,
@@ -160,6 +236,7 @@ impl SingleEnv {
             episode_count: 0,
             last_won: false,
             last_place: 1,
+            telemetry: EpisodeTelemetry::default(),
         }
     }
 
@@ -177,8 +254,9 @@ impl SingleEnv {
         league_nets: &[Arc<StrategyNet>],
     ) {
         self.episode_count += 1;
-        let (sim, agent_id, initial_humans, opponents) = build_episode(
+        let (sim, agent_id, initial_humans, opponents, lobby_family) = build_episode(
             map_pool,
+            None,
             ruleset,
             curriculum_tier,
             opponent_buff,
@@ -192,8 +270,11 @@ impl SingleEnv {
         );
         self.sim = sim;
         self.agent_id = agent_id;
+        self.agent_state.reset();
+        self.lobby_family = lobby_family;
         self.initial_humans = initial_humans;
         self.opponents = opponents;
+        self.last_obs = extract_strategy_obs_with_state(&self.sim, self.agent_id, &mut self.agent_state);
         self.prev_potential = compute_potential(&self.sim, self.agent_id);
     }
 
@@ -216,7 +297,6 @@ impl SingleEnv {
         start_net: Option<&StartLocationNet>,
         league_nets: &[Arc<StrategyNet>],
     ) -> (StrategyObs, f32, bool, bool, u16) {
-        let obs_before = extract_strategy_obs(&self.sim, self.agent_id);
         let dec = StrategyDecision {
             mil_action: mil,
             ratio_action: ratio,
@@ -224,7 +304,14 @@ impl SingleEnv {
             special_action: special,
             value: 0.0,
         };
-        execute_strategy_decision(&mut self.sim, self.agent_id, &obs_before, dec);
+        // Use cached `self.last_obs` directly (eliminates 2x duplicate extract_strategy_obs per step!)
+        execute_strategy_decision_with_state(
+            &mut self.sim,
+            self.agent_id,
+            &self.last_obs,
+            dec,
+            &mut self.agent_state,
+        );
 
         for _ in 0..self.decision_ticks {
             if self.sim.done || !self.sim.players[self.agent_id as usize].alive {
@@ -236,6 +323,7 @@ impl SingleEnv {
                     OpponentController::LeaguePolicy {
                         player_id,
                         net,
+                        state,
                         cadence,
                         offset,
                     } => {
@@ -243,9 +331,9 @@ impl SingleEnv {
                         if self.sim.players[pid as usize].alive
                             && (self.sim.tick + *offset) % *cadence == 0
                         {
-                            let o = extract_strategy_obs(&self.sim, pid);
+                            let o = extract_strategy_obs_with_state(&self.sim, pid, state);
                             let d = net.select_greedy(&o);
-                            execute_strategy_decision(&mut self.sim, pid, &o, d);
+                            execute_strategy_decision_with_state(&mut self.sim, pid, &o, d, state);
                         }
                     }
                 }
@@ -255,7 +343,11 @@ impl SingleEnv {
 
         let agent_dead = !self.sim.players[self.agent_id as usize].alive;
         let done = self.sim.done || agent_dead;
-        let new_pot = if done { 0.0 } else { compute_potential(&self.sim, self.agent_id) };
+        let new_pot = if done {
+            0.0
+        } else {
+            compute_potential(&self.sim, self.agent_id)
+        };
         let mut reward = shaping_coef * (gamma * new_pot - self.prev_potential);
         self.prev_potential = new_pot;
 
@@ -263,42 +355,86 @@ impl SingleEnv {
         let mut place = 1u16;
         if done {
             won = self.sim.winner == Some(self.agent_id);
+            let conquest = won && self.sim.tick < self.sim.config.max_ticks;
             place = self.sim.players[self.agent_id as usize]
                 .finish_place
                 .unwrap_or_else(|| {
                     if won {
                         1
                     } else {
-                        // Rank by tiles owned if truncated at max_ticks
                         let my_t = self.sim.players[self.agent_id as usize].num_tiles_owned;
                         let better = self
                             .sim
                             .players
                             .iter()
                             .skip(1)
-                            .filter(|q| q.alive && q.player_type != PlayerType::Bot && q.num_tiles_owned > my_t)
+                            .filter(|q| {
+                                q.alive
+                                    && q.player_type != PlayerType::Bot
+                                    && q.num_tiles_owned > my_t
+                            })
                             .count();
                         (better + 1) as u16
                     }
                 });
 
-            // Full +2.0 terminal utility for winning (keeping strong critic signal on giant 10-min maps),
-            // PLUS +0.5..+0.8 decisive-conquest bonus for finishing before max_ticks!
-            let _n_comp = self.initial_humans.max(2) as f32;
+            // Aligned win-rate terminal utility: +2.0 for ANY win (conquest or timeout),
+            // plus a tiny +0.10 tiebreaker for early conquest so 90% safe play ALWAYS beats 70% rush!
             if won {
                 reward += 2.0;
-                if self.sim.tick < self.sim.config.max_ticks {
-                    let speed_bonus = 0.3
-                        * (1.0 - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32))
+                if conquest {
+                    let speed = 1.0
+                        - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32)
                             .clamp(0.0, 1.0);
-                    reward += 0.5 + speed_bonus;
+                    reward += 0.05 + 0.05 * speed;
+                }
+            }
+
+            // Record episode telemetry before reset
+            self.telemetry.episodes += 1;
+            if won {
+                self.telemetry.wins += 1;
+            }
+            if conquest {
+                self.telemetry.conquest_wins += 1;
+            }
+            self.telemetry.sams_built += self.agent_state.sams_built as u64;
+            self.telemetry.silos_built += self.agent_state.silos_built as u64;
+            self.telemetry.hydro_fired += self.agent_state.hydro_fired as u64;
+            self.telemetry.mirv_fired += self.agent_state.mirv_fired as u64;
+            self.telemetry.reserves_started += self.agent_state.reserves_started as u64;
+            self.telemetry.reserves_completed += self.agent_state.reserves_completed as u64;
+            self.telemetry.reserves_cancelled += self.agent_state.reserves_cancelled as u64;
+            match self.lobby_family {
+                LobbyFamily::GoodHuman => {
+                    self.telemetry.gh_eps += 1;
+                    if won {
+                        self.telemetry.gh_wins += 1;
+                    }
+                }
+                LobbyFamily::ExpertUnbuffed => {
+                    self.telemetry.exp_eps += 1;
+                    if won {
+                        self.telemetry.exp_wins += 1;
+                    }
+                }
+                LobbyFamily::ExpertBuffed => {
+                    self.telemetry.buff_eps += 1;
+                    if won {
+                        self.telemetry.buff_wins += 1;
+                    }
+                }
+                LobbyFamily::LeagueMixed => {
+                    self.telemetry.league_eps += 1;
+                    if won {
+                        self.telemetry.league_wins += 1;
+                    }
                 }
             }
 
             self.last_won = won;
             self.last_place = place;
 
-            // Auto-reset for next PPO step
             self.reset(
                 map_pool,
                 ruleset,
@@ -310,9 +446,12 @@ impl SingleEnv {
                 start_net,
                 league_nets,
             );
+            return (self.last_obs.clone(), reward, done, won, place);
         }
 
-        let next_obs = extract_strategy_obs(&self.sim, self.agent_id);
+        let next_obs =
+            extract_strategy_obs_with_state(&self.sim, self.agent_id, &mut self.agent_state);
+        self.last_obs = next_obs.clone();
         (next_obs, reward, done, won, place)
     }
 }
@@ -320,6 +459,7 @@ impl SingleEnv {
 #[allow(clippy::too_many_arguments)]
 fn build_episode(
     map_pool: &[Arc<GameMap>],
+    fixed_map_idx: Option<usize>,
     ruleset_mode: RulesetMode,
     curriculum_tier: u8,
     opponent_buff: f64,
@@ -330,18 +470,27 @@ fn build_episode(
     start_net: Option<&StartLocationNet>,
     league_nets: &[Arc<StrategyNet>],
     rng: &mut ChaCha8Rng,
-) -> (GameSim, PlayerId, usize, Vec<OpponentController>) {
-    let map = map_pool[rng.gen_range(0..map_pool.len())].clone();
+) -> (GameSim, PlayerId, usize, Vec<OpponentController>, LobbyFamily) {
+    let map = match fixed_map_idx {
+        Some(idx) => map_pool[idx % map_pool.len()].clone(),
+        None => map_pool[rng.gen_range(0..map_pool.len())].clone(),
+    };
     let ep_seed: u64 = rng.gen();
     let mut cfg = match ruleset_mode {
         RulesetMode::FrontWars => SimConfig::frontwars_default(ep_seed),
-        RulesetMode::OpenFront => SimConfig::openfront_default(ep_seed),
+        RulesetMode::OpenFront => {
+            let mut c = SimConfig::openfront_default(ep_seed);
+            // In training, mix 30% FrontWars-72% win threshold so OpenFront weights shine on live 72% lobbies too!
+            if randomize_buff && rng.gen_bool(0.30) {
+                c.win_threshold_tenths = 720;
+            }
+            c
+        }
         RulesetMode::Mixed => {
             if rng.gen_bool(0.5) {
                 SimConfig::frontwars_default(ep_seed)
             } else {
                 let mut c = SimConfig::openfront_default(ep_seed);
-                // Half of OpenFront episodes use FrontWars's 72% win threshold (matching live self-hosted server!)
                 if rng.gen_bool(0.5) {
                     c.win_threshold_tenths = 720;
                 }
@@ -351,29 +500,13 @@ fn build_episode(
     };
     cfg.max_ticks = max_ticks;
     cfg.fast_spawn_phase = true;
-    // In 35% of training episodes, disable alliances completely so the AI learns ruthless military/nuclear conquest
-    // without ever leaning on diplomatic peace cheese! (Evaluation episodes keep randomize_buff=false -> unmodified.)
-    if randomize_buff && rng.gen_bool(0.35) {
-        cfg.disable_alliances = true;
-    }
-
-    let mut sim = GameSim::new(map, cfg);
-    let agent_id = sim.add_player("FrontAI", PlayerType::Human, PlayerBuffs::default());
-
-    let mut opponents = Vec::new();
-    let mut experts = OpponentStyle::expert_archetypes().to_vec();
-    // Fisher-Yates shuffle so 6p lobbies get EXACTLY 1 of each of the 5 Expert archetypes!
-    for i in (1..experts.len()).rev() {
-        let j = rng.gen_range(0..=i);
-        experts.swap(i, j);
-    }
 
     let effective_humans = if num_humans == 0 {
-        // Stratified training distribution: 20% 1v1, 35% 4p FFA, 45% 6p FFA!
+        // Stratified training distribution biased toward 6p FFA: 15% 1v1, 30% 4p, 55% 6p
         let r = rng.gen_range(0..20);
-        if r < 4 {
+        if r < 3 {
             2
-        } else if r < 11 {
+        } else if r < 9 {
             4
         } else {
             6
@@ -382,47 +515,88 @@ fn build_episode(
         num_humans
     };
 
-    // During training (randomize_buff=true), run 35% full-lobby GoodHuman games (non-allying pure-Eco Atom-Bomb spammers)
-    // and 65% full-lobby All-5-Expert games so the agent masters BOTH full GoodHuman FFAs AND All-5-Expert FFAs!
-    let good_human_lobby = randomize_buff && curriculum_tier >= 2 && rng.gen_bool(0.35);
+    // Sample EXPLICIT benchmark-matching lobby family first (ZERO league dilution inside pure suites!)
+    let (lobby_family, ep_buff, league_slot_prob) = if !randomize_buff {
+        // Exact evaluation mode
+        let fam = if curriculum_tier == 1 {
+            LobbyFamily::GoodHuman
+        } else if curriculum_tier >= 3 && opponent_buff > 1.0 {
+            LobbyFamily::ExpertBuffed
+        } else {
+            LobbyFamily::ExpertUnbuffed
+        };
+        let b = if curriculum_tier >= 3 && opponent_buff > 1.0 {
+            opponent_buff
+        } else {
+            1.0
+        };
+        (fam, b, 0.0)
+    } else if curriculum_tier < 2 {
+        (LobbyFamily::GoodHuman, 1.0, 0.0)
+    } else {
+        let r = rng.gen_range(0..100);
+        if r < 30 {
+            // 30% PURE GoodHuman lobbies (0% league -> true 5-GoodHuman Atom-Bomb gauntlet!)
+            (LobbyFamily::GoodHuman, 1.0, 0.0)
+        } else if r < 58 {
+            // 28% PURE Unbuffed All-5-Expert lobbies
+            (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
+        } else if r < 82 {
+            // 24% PURE Buffed All-5-Expert lobbies with explicit mass at 1.15x and 1.20x!
+            if curriculum_tier >= 3 && opponent_buff > 1.0 {
+                let b_roll = rng.gen_range(0..10);
+                let b = if b_roll < 3 && opponent_buff >= 1.15 {
+                    1.15
+                } else if b_roll < 6 && opponent_buff >= 1.20 {
+                    1.20
+                } else {
+                    rng.gen_range(1.06..=opponent_buff)
+                };
+                (LobbyFamily::ExpertBuffed, b, 0.0)
+            } else {
+                (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
+            }
+        } else if !league_nets.is_empty() {
+            // 18% League Self-Play / Mixed Elite lobbies (50% League clones, mild buff!)
+            let b = if curriculum_tier >= 3 && opponent_buff > 1.0 {
+                rng.gen_range(1.0..=opponent_buff)
+            } else {
+                1.0
+            };
+            (LobbyFamily::LeagueMixed, b, 0.50)
+        } else {
+            (LobbyFamily::ExpertUnbuffed, 1.0, 0.0)
+        }
+    };
 
-    // Randomize spawn order so our agent spawns sometimes early, sometimes late (real lobby timing!)
+    // Disable alliances in 25% of Expert training games so the agent never leans on diplomatic peace cheese
+    if randomize_buff
+        && matches!(
+            lobby_family,
+            LobbyFamily::ExpertUnbuffed | LobbyFamily::ExpertBuffed
+        )
+        && rng.gen_bool(0.25)
+    {
+        cfg.disable_alliances = true;
+    }
+
+    let mut sim = GameSim::new(map, cfg);
+    let agent_id = sim.add_player("FrontAI", PlayerType::Human, PlayerBuffs::default());
+
+    let mut opponents = Vec::new();
+    let mut experts = OpponentStyle::expert_archetypes().to_vec();
+    for i in (1..experts.len()).rev() {
+        let j = rng.gen_range(0..=i);
+        experts.swap(i, j);
+    }
+
     let agent_spawn_rank = rng.gen_range(0..effective_humans.max(1));
 
-    let league_prob = if league_nets.is_empty() {
-        0.0
-    } else if curriculum_tier >= 4 {
-        0.30
-    } else if curriculum_tier >= 3 {
-        0.25
-    } else if curriculum_tier >= 2 {
-        0.22
-    } else {
-        0.0
-    };
-
-    // During training (randomize_buff=true), sample per-episode buff uniformly in [1.0, opponent_buff]
-    // so every rollout spans 1.00x finishing games AND up to opponent_buff hardcore games (preventing 0%-WR starvation!).
-    // During evaluation (randomize_buff=false), apply the exact requested opponent_buff.
-    let ep_buff = if curriculum_tier >= 3 && opponent_buff > 1.0 {
-        if randomize_buff {
-            rng.gen_range(1.0..=opponent_buff)
-        } else {
-            opponent_buff
-        }
-    } else {
-        1.0
-    };
-
-    let mut opp_ids = Vec::new();
     for i in 0..effective_humans.saturating_sub(1) {
-        // Mix frozen league self-play opponents early (when league_nets non-empty!)
-        let use_league = league_prob > 0.0 && rng.gen_bool(league_prob);
+        let use_league = league_slot_prob > 0.0 && !league_nets.is_empty() && rng.gen_bool(league_slot_prob);
 
         let mut buffs = PlayerBuffs::default();
         if ep_buff > 1.0 {
-            // Scripted Experts get full ep_buff (growth, gold, max_troops, attack efficiency, starting gold);
-            // League self-play clones get 25% of ep_buff so they stay super tough without causing 0%-WR starvation.
             let eff_b = if use_league {
                 1.0 + (ep_buff - 1.0) * 0.25
             } else {
@@ -435,31 +609,24 @@ fn build_episode(
             buffs.starting_gold_bonus = ((eff_b - 1.0) * 100_000.0).max(0.0) as u64;
         }
         let pid = sim.add_player(format!("Opp_{}", i), PlayerType::Human, buffs);
-        opp_ids.push(pid);
 
         if use_league {
             let net = league_nets[rng.gen_range(0..league_nets.len())].clone();
             opponents.push(OpponentController::LeaguePolicy {
                 player_id: pid,
                 net,
+                state: AgentRuntimeState::default(),
                 cadence: 6,
                 offset: rng.gen_range(0..6),
             });
         } else {
-            // Exact, honest tier definitions in evaluation (randomize_buff=false):
-            // Tier 0 = Nation, Tier 1 = 100% GoodHuman, Tier 2+ = 100% distinct shuffled Expert archetypes!
-            // During training (randomize_buff=true), mix 25% GoodHuman (non-allying pure-Eco Atom-Bomb spammer)
-            // into Tier 2+ so the AI builds SAM umbrellas & crushes every human archetype!
             let style = match curriculum_tier {
                 0 => OpponentStyle::Nation,
                 1 => OpponentStyle::GoodHuman,
-                _ => {
-                    if good_human_lobby {
-                        OpponentStyle::GoodHuman
-                    } else {
-                        experts[i % experts.len()]
-                    }
-                }
+                _ => match lobby_family {
+                    LobbyFamily::GoodHuman => OpponentStyle::GoodHuman,
+                    _ => experts[i % experts.len()],
+                },
             };
             opponents.push(OpponentController::Scripted(ScriptedBot::new(pid, style, rng)));
         }
@@ -474,7 +641,6 @@ fn build_episode(
         )));
     }
 
-    // Spawn opponents before agent_spawn_rank
     for (idx, opp) in opponents.iter_mut().enumerate() {
         if idx == agent_spawn_rank {
             spawn_agent(&mut sim, agent_id, start_net);
@@ -491,7 +657,7 @@ fn build_episode(
     }
     sim.end_spawn_phase();
 
-    (sim, agent_id, effective_humans, opponents)
+    (sim, agent_id, effective_humans, opponents, lobby_family)
 }
 
 fn spawn_agent(sim: &mut GameSim, pid: PlayerId, start_net: Option<&StartLocationNet>) {
@@ -540,7 +706,13 @@ fn pack_obs_dict<'py>(py: Python<'py>, obs_list: &[StrategyObs]) -> PyResult<Bou
     }
 
     let d = PyDict::new(py);
-    d.set_item("global", PyArray2::from_vec2(py, &g_flat.chunks(GLOBAL_DIM).map(|c| c.to_vec()).collect::<Vec<_>>())?)?;
+    d.set_item(
+        "global",
+        PyArray2::from_vec2(
+            py,
+            &g_flat.chunks(GLOBAL_DIM).map(|c| c.to_vec()).collect::<Vec<_>>(),
+        )?,
+    )?;
     d.set_item("entities", PyArray1::from_vec(py, e_flat).reshape([n, MAX_ENTITIES, ENTITY_DIM])?)?;
     d.set_item("entity_valid", PyArray1::from_vec(py, ev_flat).reshape([n, MAX_ENTITIES])?)?;
     d.set_item("map_grid", PyArray1::from_vec(py, m_flat).reshape([n, MAP_CH, MAP_GRID, MAP_GRID])?)?;
@@ -565,6 +737,7 @@ pub struct VecFrontEnv {
     shaping_coef: f32,
     start_net: Option<StartLocationNet>,
     league_nets: Vec<Arc<StrategyNet>>,
+    league_total_added: usize,
 }
 
 #[pymethods]
@@ -608,13 +781,18 @@ impl VecFrontEnv {
         seed: u64,
     ) -> PyResult<Self> {
         let rs = parse_ruleset_mode(ruleset);
-        let map_pool = load_map_pool(&map_dirs, variant, max_dim, include_proc, seed);
+        let map_pool = load_map_pool(&map_dirs, variant, max_dim, include_proc, seed)?;
         let start_net = match start_net_path {
-            Some(p) if Path::new(&p).exists() => Some(
-                StartLocationNet::load(Path::new(&p))
-                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-            ),
-            _ => None,
+            Some(p) => {
+                if !Path::new(&p).exists() {
+                    return Err(PyRuntimeError::new_err(format!("start_net_path does not exist: {}", p)));
+                }
+                Some(
+                    StartLocationNet::load(Path::new(&p))
+                        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+                )
+            }
+            None => None,
         };
         let envs: Vec<SingleEnv> = (0..num_envs)
             .into_par_iter()
@@ -648,6 +826,7 @@ impl VecFrontEnv {
             shaping_coef,
             start_net,
             league_nets: Vec::new(),
+            league_total_added: 0,
         })
     }
 
@@ -656,12 +835,22 @@ impl VecFrontEnv {
         self.opponent_buff = opponent_buff;
     }
 
+    /// Add a frozen League snapshot while preserving long-term style diversity:
+    /// slots 0..4 hold pinned early/milestone checkpoints; slots 4..10 rotate recent elites!
     fn add_league_checkpoint(&mut self, weights_path: String) -> PyResult<()> {
-        let net = StrategyNet::load(Path::new(&weights_path))
-            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-        self.league_nets.push(Arc::new(net));
-        if self.league_nets.len() > 8 {
-            self.league_nets.remove(0);
+        let net = Arc::new(
+            StrategyNet::load(Path::new(&weights_path))
+                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+        );
+        self.league_total_added += 1;
+        const MAX_POOL: usize = 10;
+        const PINNED_SLOTS: usize = 4;
+        if self.league_nets.len() < MAX_POOL {
+            self.league_nets.push(net);
+        } else {
+            // Rotate recent slots [PINNED_SLOTS..MAX_POOL) while keeping earliest milestones pinned!
+            let recent_idx = PINNED_SLOTS + (self.league_total_added % (MAX_POOL - PINNED_SLOTS));
+            self.league_nets[recent_idx] = net;
         }
         Ok(())
     }
@@ -671,6 +860,35 @@ impl VecFrontEnv {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         self.start_net = Some(net);
         Ok(())
+    }
+
+    /// Drain and return aggregated completed-episode telemetry (SAMs, Silos, H-Bombs, MIRVs, reserves, per-family WR).
+    fn pop_episode_stats<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let mut agg = EpisodeTelemetry::default();
+        for e in &mut self.envs {
+            agg.merge(&e.telemetry);
+            e.telemetry = EpisodeTelemetry::default();
+        }
+        let d = PyDict::new(py);
+        d.set_item("episodes", agg.episodes)?;
+        d.set_item("wins", agg.wins)?;
+        d.set_item("conquest_wins", agg.conquest_wins)?;
+        d.set_item("sams_built", agg.sams_built)?;
+        d.set_item("silos_built", agg.silos_built)?;
+        d.set_item("hydro_fired", agg.hydro_fired)?;
+        d.set_item("mirv_fired", agg.mirv_fired)?;
+        d.set_item("reserves_started", agg.reserves_started)?;
+        d.set_item("reserves_completed", agg.reserves_completed)?;
+        d.set_item("reserves_cancelled", agg.reserves_cancelled)?;
+        d.set_item("gh_eps", agg.gh_eps)?;
+        d.set_item("gh_wins", agg.gh_wins)?;
+        d.set_item("exp_eps", agg.exp_eps)?;
+        d.set_item("exp_wins", agg.exp_wins)?;
+        d.set_item("buff_eps", agg.buff_eps)?;
+        d.set_item("buff_wins", agg.buff_wins)?;
+        d.set_item("league_eps", agg.league_eps)?;
+        d.set_item("league_wins", agg.league_wins)?;
+        Ok(d)
     }
 
     fn reset<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -689,7 +907,7 @@ impl VecFrontEnv {
                 .par_iter_mut()
                 .map(|e| {
                     e.reset(map_pool, rs, tier, buff, nh, nb, mt, snet, lnets);
-                    extract_strategy_obs(&e.sim, e.agent_id)
+                    e.last_obs.clone()
                 })
                 .collect()
         });
@@ -807,7 +1025,7 @@ impl VecFrontEnv {
                 .map(|e| {
                     let mut buf = Vec::with_capacity(steps_per_env);
                     for _ in 0..steps_per_env {
-                        let o = extract_strategy_obs(&e.sim, e.agent_id);
+                        let o = e.last_obs.clone();
                         let dec = grandmaster_teacher_decision(&e.sim, e.agent_id, &o);
                         buf.push((
                             o,
@@ -866,15 +1084,12 @@ impl VecFrontEnv {
 }
 
 /// Generate paired-seed counterfactual spawn-quality rollouts in parallel via Rayon!
-/// For each scenario `(map, seed, existing spawns)`, evaluates `candidates_per_scenario` diverse
-/// candidate spawns with identical opponents & frozen downstream policy (StrategyNet or Teacher),
-/// returning exact relative outcomes so StartLocationNet learns pure spawn quality!
 #[pyfunction]
 #[pyo3(signature = (
     map_dirs,
     num_scenarios,
     candidates_per_scenario = 6,
-    rollout_ticks = 900,
+    rollout_ticks = 4500,
     variant = "map16x",
     max_dim = Some(128),
     include_proc = 4,
@@ -901,13 +1116,18 @@ fn collect_start_dataset<'py>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rs = parse_ruleset(ruleset);
-    let map_pool = load_map_pool(&map_dirs, variant, max_dim, include_proc, seed);
+    let map_pool = load_map_pool(&map_dirs, variant, max_dim, include_proc, seed)?;
     let strategy_net = match strategy_net_path {
-        Some(p) if Path::new(&p).exists() => Some(Arc::new(
-            StrategyNet::load(Path::new(&p))
-                .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
-        )),
-        _ => None,
+        Some(p) => {
+            if !Path::new(&p).exists() {
+                return Err(PyRuntimeError::new_err(format!("strategy_net_path does not exist: {}", p)));
+            }
+            Some(Arc::new(
+                StrategyNet::load(Path::new(&p))
+                    .map_err(|e| PyRuntimeError::new_err(e.to_string()))?,
+            ))
+        }
+        None => None,
     };
 
     struct ScenarioSample {
@@ -934,19 +1154,24 @@ fn collect_start_dataset<'py>(
                 cfg.max_ticks = rollout_ticks;
                 cfg.fast_spawn_phase = true;
 
-                // Spawn some opponents BEFORE our agent picks so StartNet learns opponent-aware placement!
                 let eff_humans = if num_humans == 0 {
                     *[2usize, 4, 6].get(rng.gen_range(0..3)).unwrap()
                 } else {
                     num_humans
                 };
+                let gh_lobby = rng.gen_bool(0.35);
                 let mut base_sim = GameSim::new(map.clone(), cfg.clone());
                 let agent_id = base_sim.add_player("FrontAI", PlayerType::Human, PlayerBuffs::default());
                 let experts = OpponentStyle::expert_archetypes();
                 let mut opp_specs: Vec<(PlayerId, OpponentStyle)> = Vec::new();
                 for i in 0..eff_humans.saturating_sub(1) {
                     let pid = base_sim.add_player(format!("E_{}", i), PlayerType::Human, PlayerBuffs::default());
-                    opp_specs.push((pid, experts[rng.gen_range(0..experts.len())]));
+                    let st = if gh_lobby {
+                        OpponentStyle::GoodHuman
+                    } else {
+                        experts[rng.gen_range(0..experts.len())]
+                    };
+                    opp_specs.push((pid, st));
                 }
                 for i in 0..num_bots {
                     let pid = base_sim.add_player(format!("B_{}", i), PlayerType::Bot, PlayerBuffs::default());
@@ -967,13 +1192,11 @@ fn collect_start_dataset<'py>(
                     .filter(|&i| feats.candidate_valid[i])
                     .collect();
 
-                // Sample `candidates_per_scenario` diverse candidates (mix top heuristic + random legal for exploration!)
                 let mut chosen_cands: Vec<usize> = Vec::new();
                 if !valid_indices.is_empty() {
                     let heur = heuristic_score_candidates(&feats);
                     let mut ranked = valid_indices.clone();
                     ranked.sort_by(|&a, &b| heur[b].total_cmp(&heur[a]));
-                    // Take top 2 + random exploration candidates so net sees both strong & weak spawns!
                     for &c in ranked.iter().take(2.min(candidates_per_scenario)) {
                         chosen_cands.push(c);
                     }
@@ -989,7 +1212,6 @@ fn collect_start_dataset<'py>(
                 let mut eval_scores = vec![0.0f32; START_CANDIDATES];
                 let mut raw_vals: Vec<(usize, f32)> = Vec::new();
 
-                // Paired-seed rollouts: identical base seed, identical opponent styles & remaining spawns!
                 let base_spawns: Vec<(PlayerId, Option<u32>)> = base_sim
                     .players
                     .iter()
@@ -1003,11 +1225,14 @@ fn collect_start_dataset<'py>(
                     let mut bots = Vec::new();
                     let mut roll_rng = ChaCha8Rng::seed_from_u64(ep_seed.wrapping_add(777));
                     for &(pid_orig, st) in &opp_specs {
-                        let ptype = if st == OpponentStyle::Bot { PlayerType::Bot } else { PlayerType::Human };
+                        let ptype = if st == OpponentStyle::Bot {
+                            PlayerType::Bot
+                        } else {
+                            PlayerType::Human
+                        };
                         let pid = sim.add_player(format!("O_{}", pid_orig), ptype, PlayerBuffs::default());
                         bots.push(ScriptedBot::new(pid, st, &mut roll_rng));
                     }
-                    // Restore pre-spawned opponents identically
                     for &(pid_orig, sp_opt) in &base_spawns {
                         if pid_orig != aid {
                             if let Some(t) = sp_opt {
@@ -1018,12 +1243,10 @@ fn collect_start_dataset<'py>(
                             }
                         }
                     }
-                    // Place agent at candidate tile!
                     let ctile = feats.candidate_tiles[cand_idx];
                     if !sim.spawn_player_at(aid, ctile) {
                         continue;
                     }
-                    // Spawn remaining opponents identically
                     for b in &mut bots {
                         if !b.spawned {
                             b.act(&mut sim);
@@ -1031,15 +1254,16 @@ fn collect_start_dataset<'py>(
                     }
                     sim.end_spawn_phase();
 
+                    let mut a_state = AgentRuntimeState::default();
                     while !sim.done && sim.players[aid as usize].alive && sim.tick < rollout_ticks {
                         if sim.tick % 6 == 0 {
-                            let o = extract_strategy_obs(&sim, aid);
+                            let o = extract_strategy_obs_with_state(&sim, aid, &mut a_state);
                             let dec = if let Some(ref snet) = strategy_net {
                                 snet.select_greedy(&o)
                             } else {
                                 grandmaster_teacher_decision(&sim, aid, &o)
                             };
-                            execute_strategy_decision(&mut sim, aid, &o, dec);
+                            execute_strategy_decision_with_state(&mut sim, aid, &o, dec, &mut a_state);
                         }
                         for b in &mut bots {
                             b.act(&mut sim);
@@ -1047,7 +1271,6 @@ fn collect_start_dataset<'py>(
                         sim.step_tick();
                     }
 
-                    // Outcome score combining win, survival, land share, troop mass, kills, and economy!
                     let p = &sim.players[aid as usize];
                     let non_f = sim.non_fallout_land().max(1) as f32;
                     let share = (p.num_tiles_owned as f32) / non_f;
@@ -1064,10 +1287,14 @@ fn collect_start_dataset<'py>(
                     raw_vals.push((cand_idx, score));
                 }
 
-                // Normalize relative scores within paired scenario (zero-mean, unit-std -> pure spawn advantage!)
                 if !raw_vals.is_empty() {
-                    let mean: f32 = raw_vals.iter().map(|x| x.1).sum::<f32>() / (raw_vals.len() as f32);
-                    let var: f32 = raw_vals.iter().map(|x| (x.1 - mean).powi(2)).sum::<f32>() / (raw_vals.len() as f32);
+                    let mean: f32 =
+                        raw_vals.iter().map(|x| x.1).sum::<f32>() / (raw_vals.len() as f32);
+                    let var: f32 = raw_vals
+                        .iter()
+                        .map(|x| (x.1 - mean).powi(2))
+                        .sum::<f32>()
+                        / (raw_vals.len() as f32);
                     let std = var.sqrt().max(0.02);
                     for (ci, val) in raw_vals {
                         eval_mask[ci] = true;
@@ -1120,7 +1347,7 @@ fn collect_start_dataset<'py>(
     Ok(d)
 }
 
-/// Fast parallel evaluation of pure-Rust `FrontAiAgent` against specified opponent tier & buff!
+/// Fast balanced parallel evaluation of pure-Rust `FrontAiAgent` with full nuclear & reserve telemetry!
 #[pyfunction]
 #[pyo3(signature = (
     map_dirs,
@@ -1155,19 +1382,41 @@ fn evaluate_rust_agent<'py>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rs = parse_ruleset_mode(ruleset);
-    let map_pool = load_map_pool(&map_dirs, variant, max_dim, 0, seed);
+    let map_pool = load_map_pool(&map_dirs, variant, max_dim, 0, seed)?;
+    if let Some(ref p) = start_net_path {
+        if !Path::new(p).exists() {
+            return Err(PyRuntimeError::new_err(format!("start_net_path does not exist: {}", p)));
+        }
+    }
+    if let Some(ref p) = strategy_net_path {
+        if !Path::new(p).exists() {
+            return Err(PyRuntimeError::new_err(format!("strategy_net_path does not exist: {}", p)));
+        }
+    }
     let s_path = start_net_path.map(PathBuf::from);
     let p_path = strategy_net_path.map(PathBuf::from);
     let agent = FrontAiAgent::load(s_path.as_deref(), p_path.as_deref())
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
 
-    let results: Vec<(bool, u16, u32, f64)> = py.allow_threads(|| {
+    struct EvalRow {
+        won: bool,
+        conquest: bool,
+        place: u16,
+        game_ticks: u32,
+        agent_ticks: u32,
+        share: f64,
+        state: AgentRuntimeState,
+    }
+
+    let results: Vec<EvalRow> = py.allow_threads(|| {
         (0..num_games)
             .into_par_iter()
             .map(|gi| {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed.wrapping_add((gi as u64 + 1) * 65537));
-                let (mut sim, agent_id, eff_humans, mut opponents) = build_episode(
+                // Balanced per-map cycling so every map in `map_dirs` receives equal game count!
+                let (mut sim, agent_id, eff_humans, mut opponents, _) = build_episode(
                     &map_pool,
+                    Some(gi),
                     rs,
                     opponent_tier,
                     opponent_buff,
@@ -1179,8 +1428,13 @@ fn evaluate_rust_agent<'py>(
                     &[],
                     &mut rng,
                 );
+                let mut a_state = AgentRuntimeState::default();
+                let mut agent_alive_tick = 0u32;
                 while !sim.done {
-                    agent.step(&mut sim, agent_id);
+                    if sim.players[agent_id as usize].alive {
+                        agent_alive_tick = sim.tick;
+                    }
+                    agent.step_with_state(&mut sim, agent_id, &mut a_state);
                     for opp in &mut opponents {
                         if let OpponentController::Scripted(bot) = opp {
                             bot.act(&mut sim);
@@ -1188,22 +1442,43 @@ fn evaluate_rust_agent<'py>(
                     }
                     sim.step_tick();
                 }
+                if sim.players[agent_id as usize].alive {
+                    agent_alive_tick = sim.tick;
+                }
                 let won = sim.winner == Some(agent_id);
-                let place = sim.players[agent_id as usize].finish_place.unwrap_or(eff_humans as u16);
+                let conquest = won && sim.tick < sim.config.max_ticks;
+                let place = sim.players[agent_id as usize]
+                    .finish_place
+                    .unwrap_or(eff_humans as u16);
                 let share = (sim.players[agent_id as usize].num_tiles_owned as f64)
                     / (sim.non_fallout_land().max(1) as f64);
-                (won, place, sim.tick, share)
+                EvalRow {
+                    won,
+                    conquest,
+                    place,
+                    game_ticks: sim.tick,
+                    agent_ticks: agent_alive_tick,
+                    share,
+                    state: a_state,
+                }
             })
             .collect()
     });
 
-    let wins = results.iter().filter(|r| r.0).count();
-    let avg_place = results.iter().map(|r| r.1 as f64).sum::<f64>() / (results.len().max(1) as f64);
-    let avg_ticks = results.iter().map(|r| r.2 as f64).sum::<f64>() / (results.len().max(1) as f64);
-    let avg_share = results.iter().map(|r| r.3).sum::<f64>() / (results.len().max(1) as f64);
-
-    // 95% Wilson score confidence interval for win rate
     let n = results.len().max(1) as f64;
+    let wins = results.iter().filter(|r| r.won).count();
+    let conquest_wins = results.iter().filter(|r| r.conquest).count();
+    let avg_place = results.iter().map(|r| r.place as f64).sum::<f64>() / n;
+    let avg_ticks = results.iter().map(|r| r.game_ticks as f64).sum::<f64>() / n;
+    let avg_agent_ticks = results.iter().map(|r| r.agent_ticks as f64).sum::<f64>() / n;
+    let avg_share = results.iter().map(|r| r.share).sum::<f64>() / n;
+    let avg_sams = results.iter().map(|r| r.state.sams_built as f64).sum::<f64>() / n;
+    let avg_silos = results.iter().map(|r| r.state.silos_built as f64).sum::<f64>() / n;
+    let avg_hydro = results.iter().map(|r| r.state.hydro_fired as f64).sum::<f64>() / n;
+    let avg_mirv = results.iter().map(|r| r.state.mirv_fired as f64).sum::<f64>() / n;
+    let avg_res_started = results.iter().map(|r| r.state.reserves_started as f64).sum::<f64>() / n;
+    let avg_res_done = results.iter().map(|r| r.state.reserves_completed as f64).sum::<f64>() / n;
+
     let p_hat = (wins as f64) / n;
     let z = 1.96f64;
     let denom = 1.0 + z * z / n;
@@ -1213,12 +1488,20 @@ fn evaluate_rust_agent<'py>(
     let d = PyDict::new(py);
     d.set_item("games", results.len())?;
     d.set_item("wins", wins)?;
+    d.set_item("conquest_wins", conquest_wins)?;
     d.set_item("win_rate", p_hat)?;
     d.set_item("wilson_lo95", (center - margin).max(0.0))?;
     d.set_item("wilson_hi95", (center + margin).min(1.0))?;
     d.set_item("avg_place", avg_place)?;
     d.set_item("avg_ticks", avg_ticks)?;
+    d.set_item("avg_agent_ticks", avg_agent_ticks)?;
     d.set_item("avg_land_share", avg_share)?;
+    d.set_item("avg_sams", avg_sams)?;
+    d.set_item("avg_silos", avg_silos)?;
+    d.set_item("avg_hydro", avg_hydro)?;
+    d.set_item("avg_mirv", avg_mirv)?;
+    d.set_item("avg_res_started", avg_res_started)?;
+    d.set_item("avg_res_completed", avg_res_done)?;
     Ok(d)
 }
 
@@ -1245,24 +1528,43 @@ fn rust_forward_strategy<'py>(
     ev.copy_from_slice(entity_valid.as_slice()?);
     let mg = map_grid.as_slice()?.to_vec();
 
+    let mut mil_mask = [true; NUM_MIL_ACTIONS];
+    let mut special_mask = [true; NUM_SPECIAL_ACTIONS];
+    for k in 0..MAX_ENTITIES {
+        if !ev[k] {
+            mil_mask[2 + k] = false;
+            mil_mask[2 + MAX_ENTITIES + k] = false;
+            mil_mask[2 + MAX_ENTITIES * 2 + k] = false;
+            special_mask[1 + k] = false;
+            special_mask[1 + MAX_ENTITIES + k] = false;
+            special_mask[1 + MAX_ENTITIES * 2 + k] = false;
+            special_mask[1 + MAX_ENTITIES * 3 + k] = false;
+            special_mask[1 + MAX_ENTITIES * 4 + k] = false;
+        }
+    }
     let obs = StrategyObs {
         global: g,
         entities: e,
         entity_ids: [0; MAX_ENTITIES],
         entity_valid: ev,
         map_grid: mg,
-        mil_mask: [true; NUM_MIL_ACTIONS],
+        mil_mask,
         ratio_mask: [true; NUM_RATIO_ACTIONS],
         econ_mask: [true; NUM_ECON_ACTIONS],
-        special_mask: [true; NUM_SPECIAL_ACTIONS],
+        special_mask,
     };
     let out = net.forward(&obs);
+    let greedy = net.select_greedy(&obs);
     let d = PyDict::new(py);
     d.set_item("mil_logits", PyArray1::from_vec(py, out.mil_logits))?;
     d.set_item("ratio_logits", PyArray1::from_vec(py, out.ratio_logits))?;
     d.set_item("econ_logits", PyArray1::from_vec(py, out.econ_logits))?;
     d.set_item("special_logits", PyArray1::from_vec(py, out.special_logits))?;
     d.set_item("value", out.value)?;
+    d.set_item("greedy_mil", greedy.mil_action)?;
+    d.set_item("greedy_ratio", greedy.ratio_action)?;
+    d.set_item("greedy_econ", greedy.econ_action)?;
+    d.set_item("greedy_special", greedy.special_action)?;
     Ok(d)
 }
 

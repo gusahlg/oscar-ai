@@ -1,7 +1,7 @@
 use front_sim::{rules, GameSim, PlayerId, PlayerType, Ruleset, TerrainType, UnitType};
 use std::collections::HashSet;
 
-pub const GLOBAL_DIM: usize = 64;
+pub const GLOBAL_DIM: usize = 72;
 pub const MAX_ENTITIES: usize = 16;
 pub const ENTITY_DIM: usize = 32;
 pub const MAP_CH: usize = 8;
@@ -9,11 +9,164 @@ pub const MAP_GRID: usize = 16;
 
 // Action head cardinalities
 pub const NUM_MIL_ACTIONS: usize = 2 + MAX_ENTITIES * 3 + 2; // 52
-pub const NUM_RATIO_ACTIONS: usize = 5; // 15%, 25%, 35%, 50%, 70%
-pub const NUM_ECON_ACTIONS: usize = 11;
+pub const NUM_RATIO_ACTIONS: usize = 5; // 10%, 20%, 32%, 48%, 70%
+/// Economy actions (15):
+/// 0: SaveGold / KeepReserve
+/// 1: BuildCity, 2: UpgradeCity
+/// 3: BuildPort, 4: UpgradePort
+/// 5: BuildFactory, 6: UpgradeFactory
+/// 7: BuildDefensePost
+/// 8: Build/Upgrade MissileSilo (or ReserveSilo if unaffordable & viable)
+/// 9: Build NEW SAMLauncher (or ReserveSAM if unaffordable & viable)
+/// 10: BuildWarship
+/// 11: UpgradeSAM (multi-shot capacity vs nuke spam + OpenFront range boost)
+/// 12: ReserveHydrogenBomb (persistent savings intent for 5M H-Bomb)
+/// 13: ReserveMIRV (persistent savings intent for MIRV)
+/// 14: CancelReserve (abort active savings intent)
+pub const NUM_ECON_ACTIONS: usize = 15;
 pub const NUM_SPECIAL_ACTIONS: usize = 1 + MAX_ENTITIES * 5; // 81
 
 pub const RATIO_BUCKETS: [f64; NUM_RATIO_ACTIONS] = [0.10, 0.20, 0.32, 0.48, 0.70];
+
+/// Persistent policy-selected resource savings intent.
+/// Allows PPO to choose SAMs (1.5M), Silos (1.0M), H-Bombs (5M), and MIRVs (35M) in a single
+/// decision without needing 15+ consecutive random SaveGold rolls across the 1.0M City/Port/Factory cap!
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReserveGoal {
+    #[default]
+    None,
+    SAM,
+    Silo,
+    Hydro,
+    MIRV,
+}
+
+/// Per-agent runtime controller state (identical across training, league self-play, eval, and live client!).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AgentRuntimeState {
+    pub reserve_goal: ReserveGoal,
+    pub reserve_start_tick: u32,
+    pub reserve_decisions_held: u16,
+    pub reserve_ready_ticks: u8,
+    pub prev_gold_earned: u64,
+    pub prev_gold_tick: u32,
+    pub recent_gold_per_tick: f32,
+    // Episode telemetry counters
+    pub reserves_started: u32,
+    pub reserves_completed: u32,
+    pub reserves_cancelled: u32,
+    pub sams_built: u32,
+    pub silos_built: u32,
+    pub hydro_fired: u32,
+    pub mirv_fired: u32,
+}
+
+impl AgentRuntimeState {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Idempotent per-tick refresh of recent gold income EMA and invalid/expired reserve cleanup.
+    pub fn refresh_before_obs(&mut self, sim: &GameSim, pid: PlayerId) {
+        let p = &sim.players[pid as usize];
+        if !p.alive {
+            self.reserve_goal = ReserveGoal::None;
+            return;
+        }
+        if sim.tick > self.prev_gold_tick {
+            let dt = (sim.tick - self.prev_gold_tick) as f32;
+            let dg = p.total_gold_earned.saturating_sub(self.prev_gold_earned) as f32;
+            let inst_rate = dg / dt.max(1.0);
+            if self.prev_gold_tick == 0 {
+                self.recent_gold_per_tick = inst_rate;
+            } else {
+                // Fast EMA (~40 ticks window) so recent nuke losses or trade booms reflect immediately!
+                let alpha = (dt / 40.0).clamp(0.05, 0.65);
+                self.recent_gold_per_tick =
+                    (1.0 - alpha) * self.recent_gold_per_tick + alpha * inst_rate;
+            }
+            self.prev_gold_earned = p.total_gold_earned;
+            self.prev_gold_tick = sim.tick;
+        }
+
+        if self.reserve_goal != ReserveGoal::None {
+            let ready_silos = sim
+                .structures
+                .iter()
+                .filter(|s| {
+                    s.is_ready()
+                        && s.owner == pid
+                        && s.unit_type == UnitType::MissileSilo
+                        && s.cooldown_queue.len() < s.level as usize
+                })
+                .count();
+            let cities = p.owned_count(UnitType::City);
+            let silos = p.owned_count(UnitType::MissileSilo);
+            let sams = p.owned_count(UnitType::SAMLauncher);
+
+            let prereq_ok = match self.reserve_goal {
+                ReserveGoal::None => true,
+                ReserveGoal::SAM => cities >= 2 && sams < 6,
+                ReserveGoal::Silo => cities >= 2 && silos < 4,
+                ReserveGoal::Hydro => ready_silos > 0,
+                ReserveGoal::MIRV => ready_silos > 0 && cities >= 5,
+            };
+
+            let max_hold: u16 = match self.reserve_goal {
+                ReserveGoal::MIRV => 200,
+                ReserveGoal::Hydro => 140,
+                _ => 100,
+            };
+
+            let expired = !prereq_ok
+                || self.reserve_decisions_held >= max_hold
+                || self.reserve_ready_ticks >= 3;
+
+            if expired {
+                self.reserve_goal = ReserveGoal::None;
+                self.reserve_decisions_held = 0;
+                self.reserve_ready_ticks = 0;
+                self.reserves_cancelled += 1;
+            }
+        }
+    }
+
+    pub fn target_cost(&self, sim: &GameSim, pid: PlayerId) -> u64 {
+        match self.reserve_goal {
+            ReserveGoal::None => 0,
+            ReserveGoal::SAM => sim.unit_cost(pid, UnitType::SAMLauncher),
+            ReserveGoal::Silo => sim.unit_cost(pid, UnitType::MissileSilo),
+            ReserveGoal::Hydro => sim.unit_cost(pid, UnitType::HydrogenBomb),
+            ReserveGoal::MIRV => sim.unit_cost(pid, UnitType::MIRV),
+        }
+    }
+
+    pub fn start_reserve(&mut self, goal: ReserveGoal, tick: u32) {
+        self.reserve_goal = goal;
+        self.reserve_start_tick = tick;
+        self.reserve_decisions_held = 0;
+        self.reserve_ready_ticks = 0;
+        self.reserves_started += 1;
+    }
+
+    pub fn complete_reserve(&mut self) {
+        if self.reserve_goal != ReserveGoal::None {
+            self.reserve_goal = ReserveGoal::None;
+            self.reserve_decisions_held = 0;
+            self.reserve_ready_ticks = 0;
+            self.reserves_completed += 1;
+        }
+    }
+
+    pub fn cancel_reserve(&mut self) {
+        if self.reserve_goal != ReserveGoal::None {
+            self.reserve_goal = ReserveGoal::None;
+            self.reserve_decisions_held = 0;
+            self.reserve_ready_ticks = 0;
+            self.reserves_cancelled += 1;
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct StrategyObs {
@@ -29,8 +182,21 @@ pub struct StrategyObs {
     pub special_mask: [bool; NUM_SPECIAL_ACTIONS],
 }
 
-/// Extract resolution-invariant dual-stream + entity-attention observation AND exact legality masks.
+/// Stateless compatibility wrapper (uses default empty runtime state).
 pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
+    let mut dummy = AgentRuntimeState::default();
+    extract_strategy_obs_with_state(sim, pid, &mut dummy)
+}
+
+/// Extract resolution-invariant dual-stream + entity-attention observation AND exact legality masks
+/// coupled with `AgentRuntimeState` (persistent savings intent + recent income + nuclear readiness).
+pub fn extract_strategy_obs_with_state(
+    sim: &GameSim,
+    pid: PlayerId,
+    state: &mut AgentRuntimeState,
+) -> StrategyObs {
+    state.refresh_before_obs(sim, pid);
+
     let p = &sim.players[pid as usize];
     let non_fallout = sim.non_fallout_land().max(1) as f64;
     let win_frac = (sim.config.win_threshold_tenths as f64) / 1000.0;
@@ -78,58 +244,124 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
         .collect();
     let active_allies = sim.alliances.iter().filter(|a| a.a == pid || a.b == pid).count();
 
-    let ready_silos = sim
-        .structures
+    // Single pass over structures for ready silos, SAM domes, SAM interception capacity,
+    // level-weighted economic protection (excluding SAMs from denominator!), and enemy silos!
+    let sam_cd_dur = rules::sam_cooldown(sim.config.ruleset);
+    let mut ready_silos = 0usize;
+    let mut has_ready_city = false;
+    let mut has_ready_port = false;
+    let mut has_ready_fac = false;
+    let mut has_ready_silo = false;
+    let mut has_ready_sam = false;
+    let mut my_sams: Vec<(u32, i64)> = Vec::new();
+    let mut ready_sam_shots = 0usize;
+    let mut enemy_silos_total = 0usize;
+    let mut other_ports_count = 0usize;
+
+    for s in &sim.structures {
+        if !s.alive {
+            continue;
+        }
+        if s.owner == pid {
+            if s.is_ready() {
+                match s.unit_type {
+                    UnitType::City => has_ready_city = true,
+                    UnitType::Port => has_ready_port = true,
+                    UnitType::Factory => has_ready_fac = true,
+                    UnitType::MissileSilo => {
+                        has_ready_silo = true;
+                        if s.cooldown_queue.len() < s.level as usize {
+                            ready_silos += 1;
+                        }
+                    }
+                    UnitType::SAMLauncher => {
+                        has_ready_sam = true;
+                        let r = sim
+                            .map
+                            .scaled_radius(rules::sam_range_full(sim.config.ruleset, s.level));
+                        my_sams.push((s.tile, (r * r) as i64));
+                        let active_cd = s
+                            .cooldown_queue
+                            .iter()
+                            .filter(|&&lt| sim.tick < lt + sam_cd_dur)
+                            .count();
+                        ready_sam_shots += (s.level as usize).saturating_sub(active_cd);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            if s.unit_type == UnitType::MissileSilo && !sim.is_allied(pid, s.owner) {
+                enemy_silos_total += 1;
+            }
+            if s.is_ready() && s.unit_type == UnitType::Port && sim.can_trade(pid, s.owner) {
+                other_ports_count += 1;
+            }
+        }
+    }
+
+    // Level-weighted economic & silo protection fraction (excludes SAMs from denominator!)
+    let mut total_econ_weight = 0.0f32;
+    let mut covered_econ_weight = 0.0f32;
+    for s in &sim.structures {
+        if !s.alive || s.owner != pid {
+            continue;
+        }
+        let w = match s.unit_type {
+            UnitType::City => 2.0 * (s.level as f32),
+            UnitType::MissileSilo => 2.5 * (s.level as f32),
+            UnitType::Factory | UnitType::Port => 1.5 * (s.level as f32),
+            UnitType::DefensePost => 0.5 * (s.level as f32),
+            _ => 0.0,
+        };
+        if w > 0.0 {
+            total_econ_weight += w;
+            if my_sams
+                .iter()
+                .any(|&(st, r2)| sim.map.dist_sq(st, s.tile) <= r2)
+            {
+                covered_econ_weight += w;
+            }
+        }
+    }
+
+    // Incoming enemy nukes targeting our territory
+    let incoming_nukes = sim
+        .nukes
         .iter()
-        .filter(|s| {
-            s.is_ready()
-                && s.owner == pid
-                && s.unit_type == UnitType::MissileSilo
-                && s.cooldown_queue.len() < s.level as usize
-        })
-        .count();
-    let total_my_structs = sim.structures.iter().filter(|s| s.alive && s.owner == pid).count();
-    let my_sams: Vec<(u32, i64)> = sim
-        .structures
-        .iter()
-        .filter(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::SAMLauncher)
-        .map(|s| {
-            let r = sim.map.scaled_radius(rules::sam_range_full(sim.config.ruleset, s.level));
-            (s.tile, (r * r) as i64)
-        })
-        .collect();
-    let covered_structs = sim
-        .structures
-        .iter()
-        .filter(|s| {
-            s.alive
-                && s.owner == pid
-                && s.unit_type != UnitType::SAMLauncher
-                && my_sams.iter().any(|&(st, r2)| sim.map.dist_sq(st, s.tile) <= r2)
-        })
+        .filter(|n| n.alive && n.owner != pid && sim.owner(n.dst_tile) == pid)
         .count();
 
+    // Fast single-pass shore & water-component scan (computes has_shore, has_port_shore, my_wcomps,
+    // AND exact reachable shore owners in O(shore_tiles) instead of 16x nested scans!)
     let active_boats = sim.boats.iter().filter(|b| b.alive && b.owner == pid).count();
-    let has_shore = sim.map.shore_tiles.iter().any(|&sh| sim.owner(sh) == pid);
-    let has_port_shore = if sim.config.ruleset == Ruleset::FrontWars {
-        sim.map
-            .shore_tiles
-            .iter()
-            .any(|&sh| sim.owner(sh) == pid && sim.map.is_ocean_shore(sh))
-    } else {
-        has_shore
-    };
-    let my_wcomps: HashSet<u16> = if has_shore {
-        sim.map
-            .shore_tiles
-            .iter()
-            .filter(|&&sh| sim.owner(sh) == pid)
-            .map(|&sh| sim.map.adjacent_water_comp(sh))
-            .filter(|&c| c != 0)
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let mut has_shore = false;
+    let mut has_port_shore = false;
+    let mut my_wcomps: HashSet<u16> = HashSet::new();
+    for &sh in &sim.map.shore_tiles {
+        if sim.owner(sh) == pid {
+            has_shore = true;
+            if sim.config.ruleset != Ruleset::FrontWars || sim.map.is_ocean_shore(sh) {
+                has_port_shore = true;
+            }
+            let wc = sim.map.adjacent_water_comp(sh);
+            if wc != 0 {
+                my_wcomps.insert(wc);
+            }
+        }
+    }
+    let mut reachable_shore_owners: HashSet<PlayerId> = HashSet::new();
+    if !my_wcomps.is_empty() && active_boats < rules::MAX_BOATS {
+        for &sh in &sim.map.shore_tiles {
+            let ow = sim.owner(sh);
+            if ow != pid && !reachable_shore_owners.contains(&ow) {
+                let wc = sim.map.adjacent_water_comp(sh);
+                if my_wcomps.contains(&wc) {
+                    reachable_shore_owners.insert(ow);
+                }
+            }
+        }
+    }
 
     // Border breakdown
     let total_border_sum: u32 = nbrs.values().sum::<u32>().max(1);
@@ -147,7 +379,7 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
         }
     }
 
-    // Build global feature vector (64 floats)
+    // Build global feature vector (72 floats)
     let mut g = [0.0f32; GLOBAL_DIM];
     g[0] = land_share as f32;
     g[1] = (land_share / win_frac.max(0.1)).min(1.5) as f32;
@@ -191,14 +423,23 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
 
     g[39] = (total_in / troops.max(100.0)).min(4.0) as f32;
     g[40] = (total_out / troops.max(100.0)).min(4.0) as f32;
-    g[41] = (sim.attacks.iter().filter(|a| a.active && a.attacker == pid).count() as f32) / 5.0;
+    g[41] = (sim
+        .attacks
+        .iter()
+        .filter(|a| a.active && a.attacker == pid)
+        .count() as f32)
+        / 5.0;
     g[42] = if p.is_traitor(sim.tick) { 1.0 } else { 0.0 };
     g[43] = if p.is_traitor(sim.tick) {
         ((p.traitor_until - sim.tick) as f32) / 300.0
     } else {
         0.0
     };
-    g[44] = if sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS { 1.0 } else { 0.0 };
+    g[44] = if sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS {
+        1.0
+    } else {
+        0.0
+    };
     g[45] = (sim.tick as f32) / (sim.config.max_ticks.max(1) as f32);
     g[46] = (my_rank / (alive_non_bots.len().max(1) as f64)) as f32;
     g[47] = ((p.num_tiles_owned as f64 - rank1_tiles) / non_fallout) as f32;
@@ -207,32 +448,52 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
     g[50] = (alive_bots as f32) / 24.0;
     g[51] = (active_allies as f32) / 3.0;
     g[52] = (incoming_reqs.len() as f32) / 3.0;
-    g[53] = if sim.config.ruleset == Ruleset::FrontWars { 1.0 } else { 0.0 };
+    g[53] = if sim.config.ruleset == Ruleset::FrontWars {
+        1.0
+    } else {
+        0.0
+    };
     g[54] = win_frac as f32;
     g[55] = if has_shore { 1.0 } else { 0.0 };
     g[56] = ((p.border_tiles.len() as f64) / sim.map.linear_scale / 500.0).min(3.0) as f32;
     g[57] = tn_border as f32;
     g[58] = (bot_border as f32) / (total_border_sum as f32);
     g[59] = (human_border as f32) / (total_border_sum as f32);
-    g[60] = if total_my_structs > 0 {
-        (covered_structs as f32) / (total_my_structs as f32)
+    g[60] = if total_econ_weight > 0.0 {
+        (covered_econ_weight / total_econ_weight).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let other_ports_count = sim
-        .structures
-        .iter()
-        .filter(|s| s.is_ready() && s.owner != pid && s.unit_type == UnitType::Port && sim.can_trade(pid, s.owner))
-        .count();
     g[61] = (sim.mirvs_launched as f32) / 5.0;
     g[62] = (other_ports_count as f32 / 8.0).min(2.0);
     g[63] = (sim.num_fallout_tiles as f32) / (sim.map.num_land_tiles.max(1) as f32);
+
+    // New v3 high-signal features (g[64..72]): Reserve Intent + Nuclear Risk + Recent Income + SAM Capacity!
+    let active_target_cost = state.target_cost(sim, pid);
+    g[64] = if active_target_cost > 0 {
+        ((p.gold as f64) / (active_target_cost as f64)).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    g[65] = if state.reserve_goal == ReserveGoal::SAM { 1.0 } else { 0.0 };
+    g[66] = if state.reserve_goal == ReserveGoal::Silo { 1.0 } else { 0.0 };
+    g[67] = match state.reserve_goal {
+        ReserveGoal::Hydro => 0.5,
+        ReserveGoal::MIRV => 1.0,
+        _ => 0.0,
+    };
+    g[68] = ((incoming_nukes as f32) / 2.0).min(2.0);
+    g[69] = ((enemy_silos_total as f32) / 5.0).min(2.0);
+    g[70] = ((state.recent_gold_per_tick.max(0.0) + 1.0).ln() / 12.0).clamp(0.0, 2.0);
+    g[71] = ((ready_sam_shots as f32) / 5.0).min(3.0);
 
     // =========================================================================
     // Select Top-16 Entities with GUARANTEED inclusion of incoming threats & alliance requests!
     // =========================================================================
     let (my_cx, my_cy) = p.centroid();
-    let map_diag = ((sim.map.width as f64).powi(2) + (sim.map.height as f64).powi(2)).sqrt().max(1.0);
+    let map_diag = ((sim.map.width as f64).powi(2) + (sim.map.height as f64).powi(2))
+        .sqrt()
+        .max(1.0);
 
     let mut scored_entities: Vec<(f64, PlayerId)> = Vec::new();
     for q in sim.players.iter().skip(1) {
@@ -240,15 +501,12 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
             continue;
         }
         let mut prio = 0.0;
-        // Tier 1 guarantee: actively attacking us
         if let Some(&inc) = incoming.get(&q.id) {
             prio += 1000.0 + inc / troops.max(100.0) * 100.0;
         }
-        // Tier 2 guarantee: sent us an alliance request
         if incoming_reqs.contains(&q.id) {
             prio += 800.0;
         }
-        // Tier 3: directly bordering
         if let Some(&sb) = nbrs.get(&q.id) {
             prio += 400.0 + (sb as f64).ln_1p() * 15.0;
             if q.player_type != PlayerType::Bot {
@@ -258,11 +516,9 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
                 prio += 120.0;
             }
         }
-        // Tier 4: active allies
         if sim.is_allied(pid, q.id) {
             prio += 350.0;
         }
-        // Tier 5: global power / leader relevance
         let q_share = (q.num_tiles_owned as f64) / non_fallout;
         prio += q_share * 300.0;
         if q.id == rank1_id {
@@ -299,28 +555,46 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
             0.0
         };
 
-        let q_dps = sim
-            .structures
-            .iter()
-            .filter(|s| s.is_ready() && s.owner == eid && s.unit_type == UnitType::DefensePost)
-            .count();
+        let mut q_dps = 0usize;
+        let mut q_sams_on_cd = 0usize;
+        let mut q_sams_ready_total = 0usize;
+        for s in &sim.structures {
+            if s.is_ready() && s.owner == eid {
+                if s.unit_type == UnitType::DefensePost {
+                    q_dps += 1;
+                } else if s.unit_type == UnitType::SAMLauncher {
+                    q_sams_ready_total += 1;
+                    let active_cd = s
+                        .cooldown_queue
+                        .iter()
+                        .filter(|&&lt| sim.tick < lt + sam_cd_dur)
+                        .count();
+                    if active_cd >= s.level as usize {
+                        q_sams_on_cd += 1;
+                    }
+                }
+            }
+        }
         let q_cities = q.owned_count(UnitType::City);
         let q_econ = q.owned_count(UnitType::Port) + q.owned_count(UnitType::Factory);
         let q_silos = q.owned_count(UnitType::MissileSilo);
         let q_sams = q.owned_count(UnitType::SAMLauncher);
 
-        let coastal_reach = if has_shore && active_boats < rules::MAX_BOATS {
-            sim.map.shore_tiles.iter().step_by(4).any(|&sh| {
-                sim.owner(sh) == eid && my_wcomps.contains(&sim.map.adjacent_water_comp(sh))
-            })
-        } else {
-            false
-        };
-
+        let coastal_reach = reachable_shore_owners.contains(&eid);
         let (qx, qy) = q.centroid();
         let dist = ((qx - my_cx).powi(2) + (qy - my_cy).powi(2)).sqrt() / map_diag;
         let q_v_tiles = (q.num_tiles_owned.max(1) as f64) * tile_weight;
         let q_density = q.troops / q_v_tiles;
+
+        let sam_cd_frac = if q_sams_ready_total > 0 {
+            (q_sams_on_cd as f32) / (q_sams_ready_total as f32)
+        } else {
+            0.0
+        };
+        let my_nuke_targeting = sim
+            .nukes
+            .iter()
+            .any(|n| n.alive && n.owner == pid && sim.owner(n.dst_tile) == eid);
 
         let e = &mut entities[slot];
         e[0] = 1.0;
@@ -349,32 +623,6 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
         e[22] = (q_sams as f32 / 4.0).min(2.0);
         e[23] = ((q_cities + q_silos * 2 + q_econ) as f32 / (q_sams as f32 + 1.0) / 10.0).min(2.0);
         e[24] = if coastal_reach { 1.0 } else { 0.0 };
-        let sam_cd_dur = rules::sam_cooldown(sim.config.ruleset);
-        let mut q_sams_on_cd = 0usize;
-        let mut q_sams_ready_total = 0usize;
-        for s in &sim.structures {
-            if s.is_ready() && s.owner == eid && s.unit_type == UnitType::SAMLauncher {
-                q_sams_ready_total += 1;
-                let active_cd = s
-                    .cooldown_queue
-                    .iter()
-                    .filter(|&&lt| sim.tick < lt + sam_cd_dur)
-                    .count();
-                if active_cd >= s.level as usize {
-                    q_sams_on_cd += 1;
-                }
-            }
-        }
-        let sam_cd_frac = if q_sams_ready_total > 0 {
-            (q_sams_on_cd as f32) / (q_sams_ready_total as f32)
-        } else {
-            0.0
-        };
-        let my_nuke_targeting = sim
-            .nukes
-            .iter()
-            .any(|n| n.alive && n.owner == pid && sim.owner(n.dst_tile) == eid);
-
         e[25] = dist as f32;
         e[26] = (((q.gold as f64) + 1.0).ln() / 18.0) as f32;
         e[27] = if eid == rank1_id { 1.0 } else { 0.0 };
@@ -427,7 +675,6 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
             map_grid[ch * mgg + ci] /= c;
         }
     }
-    // Ch 5: own structures, Ch 6: enemy structures
     for s in &sim.structures {
         if !s.alive {
             continue;
@@ -439,7 +686,6 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
         let ch = if s.owner == pid { 5 } else { 6 };
         map_grid[ch * mgg + ci] = (map_grid[ch * mgg + ci] + 0.25).min(2.0);
     }
-    // Ch 7: own border frontlines (contested borders!)
     let bstep = (p.border_tiles.len() / 128).max(1);
     for &bt in p.border_tiles.iter().step_by(bstep) {
         let (x, y) = sim.map.coords(bt);
@@ -450,20 +696,16 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
     }
 
     // =========================================================================
-    // Exact Action Masks (coupled cleanly to game legality!)
+    // Exact Action Masks (coupled cleanly to game legality + persistent ReserveGoal!)
     // =========================================================================
     let mut mil_mask = [false; NUM_MIL_ACTIONS];
     mil_mask[0] = true; // Hold is always legal
     let has_troops = troops >= 200.0;
     let has_tn_shore_boat = has_troops
         && !nbrs.contains_key(&0)
-        && has_shore
-        && active_boats < rules::MAX_BOATS
-        && sim.map.shore_tiles.iter().step_by(4).any(|&sh| {
-            sim.owner(sh) == 0 && my_wcomps.contains(&sim.map.adjacent_water_comp(sh))
-        });
+        && reachable_shore_owners.contains(&0);
     if has_troops && (nbrs.contains_key(&0) || has_tn_shore_boat) {
-        mil_mask[1] = true; // Expand Terra Nullius (land OR amphibious island-hop when landlocked!)
+        mil_mask[1] = true; // Expand Terra Nullius (land OR exact amphibious island-hop!)
     }
     let in_spawn_imm = sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS;
     for slot in 0..MAX_ENTITIES {
@@ -472,7 +714,8 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
         }
         let eid = entity_ids[slot];
         let allied = sim.is_allied(pid, eid);
-        let can_hit = has_troops && !in_spawn_imm && (!allied || sim.config.ruleset == Ruleset::FrontWars);
+        let can_hit =
+            has_troops && !in_spawn_imm && (!allied || sim.config.ruleset == Ruleset::FrontWars);
         if can_hit && nbrs.contains_key(&eid) {
             mil_mask[2 + slot] = true; // Land Attack
             mil_mask[2 + MAX_ENTITIES + slot] = true; // Encircle / Flank Attack
@@ -481,7 +724,6 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
             mil_mask[2 + MAX_ENTITIES * 2 + slot] = true; // Amphibious Boat Attack
         }
     }
-    // Cancel attack legal if we have at least one active non-retreating PvP attack
     if sim
         .attacks
         .iter()
@@ -489,85 +731,185 @@ pub fn extract_strategy_obs(sim: &GameSim, pid: PlayerId) -> StrategyObs {
     {
         mil_mask[50] = true;
     }
-    // Counter-attack legal if someone bordering us is actively attacking us
-    if has_troops && incoming.keys().any(|&aid| nbrs.contains_key(&aid) && !sim.is_allied(pid, aid)) {
+    if has_troops
+        && incoming
+            .keys()
+            .any(|&aid| nbrs.contains_key(&aid) && !sim.is_allied(pid, aid))
+    {
         mil_mask[51] = true;
     }
 
     let ratio_mask = [true; NUM_RATIO_ACTIONS];
 
-    // Economy mask (exact placement/upgrade legality so policies NEVER deadlock on spacing or lake-shore!)
+    // Economy mask with persistent ReserveGoal support!
     let mut econ_mask = [false; NUM_ECON_ACTIONS];
-    econ_mask[0] = true; // Save Gold always legal
     let gold = p.gold;
-    let has_interior_spot = if gold >= 125_000 {
-        front_sim::bots::find_best_interior_tile(sim, pid).is_some()
-    } else {
-        false
-    };
-    if gold >= sim.unit_cost(pid, UnitType::City) {
-        let has_ready_city = sim.structures.iter().any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::City);
-        if has_interior_spot || has_ready_city {
-            econ_mask[1] = true;
+    let cities = p.owned_count(UnitType::City);
+    let silos = p.owned_count(UnitType::MissileSilo);
+    let sams = p.owned_count(UnitType::SAMLauncher);
+    let inc_rate = state.recent_gold_per_tick.max(1.0) as f64;
+    let silo_cost = sim.unit_cost(pid, UnitType::MissileSilo);
+    let sam_cost = sim.unit_cost(pid, UnitType::SAMLauncher);
+    let hydro_cost = sim.unit_cost(pid, UnitType::HydrogenBomb);
+    let mirv_cost = sim.unit_cost(pid, UnitType::MIRV);
+
+    let under_heavy_attack = total_in > troops * 0.25;
+    let can_review_cancel = (state.reserve_decisions_held >= 12
+        && state.reserve_decisions_held % 12 == 0)
+        || under_heavy_attack;
+
+    match state.reserve_goal {
+        ReserveGoal::SAM => {
+            if gold >= sam_cost {
+                // Funded! Complete deterministically (new SAM first, else upgrade SAM, else clear/save)
+                if front_sim::bots::find_best_sam_tile(sim, pid).is_some() {
+                    econ_mask[9] = true;
+                } else if has_ready_sam {
+                    econ_mask[11] = true;
+                } else {
+                    econ_mask[0] = true;
+                    econ_mask[14] = true;
+                }
+            } else {
+                // Sticky saving: singleton {0} between periodic 12-decision review checkpoints
+                // (or immediate review if under heavy attack!), avoiding repeated coin-flip cancellations!
+                econ_mask[0] = true;
+                if can_review_cancel {
+                    econ_mask[14] = true;
+                }
+            }
         }
-        if has_ready_city {
-            econ_mask[2] = true;
+        ReserveGoal::Silo => {
+            if gold >= silo_cost {
+                if front_sim::bots::find_best_interior_tile(sim, pid).is_some() || has_ready_silo {
+                    econ_mask[8] = true;
+                } else {
+                    econ_mask[0] = true;
+                    econ_mask[14] = true;
+                }
+            } else {
+                econ_mask[0] = true;
+                if can_review_cancel {
+                    econ_mask[14] = true;
+                }
+            }
         }
-    }
-    if gold >= sim.unit_cost(pid, UnitType::Port) {
-        let has_ready_port = sim
-            .structures
-            .iter()
-            .any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port);
-        if has_port_shore && (front_sim::bots::find_best_port_tile(sim, pid).is_some() || has_ready_port) {
-            econ_mask[3] = true;
+        ReserveGoal::Hydro => {
+            econ_mask[0] = true;
+            if gold >= hydro_cost || can_review_cancel {
+                econ_mask[14] = true;
+            }
         }
-        if has_ready_port {
-            econ_mask[4] = true;
+        ReserveGoal::MIRV => {
+            econ_mask[0] = true;
+            if gold >= mirv_cost || can_review_cancel {
+                econ_mask[14] = true;
+            }
         }
-    }
-    if gold >= sim.unit_cost(pid, UnitType::Factory) {
-        let has_ready_fac = sim.structures.iter().any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Factory);
-        if has_interior_spot || has_ready_fac {
-            econ_mask[5] = true;
+        ReserveGoal::None => {
+            econ_mask[0] = true;
+            let has_interior_spot = if gold >= 125_000 {
+                front_sim::bots::find_best_interior_tile(sim, pid).is_some()
+            } else {
+                false
+            };
+
+            if gold >= sim.unit_cost(pid, UnitType::City) {
+                if has_interior_spot || has_ready_city {
+                    econ_mask[1] = true;
+                }
+                if has_ready_city {
+                    econ_mask[2] = true;
+                }
+            }
+            if gold >= sim.unit_cost(pid, UnitType::Port) {
+                if has_port_shore
+                    && (has_ready_port || front_sim::bots::find_best_port_tile(sim, pid).is_some())
+                {
+                    econ_mask[3] = true;
+                }
+                if has_ready_port {
+                    econ_mask[4] = true;
+                }
+            }
+            if gold >= sim.unit_cost(pid, UnitType::Factory) {
+                if has_interior_spot || has_ready_fac {
+                    econ_mask[5] = true;
+                }
+                if has_ready_fac {
+                    econ_mask[6] = true;
+                }
+            }
+            if gold >= sim.unit_cost(pid, UnitType::DefensePost)
+                && cities >= 2
+                && p.owned_count(UnitType::DefensePost) < 4
+                && !p.border_tiles.is_empty()
+                && front_sim::bots::find_best_defense_post_tile(sim, pid).is_some()
+            {
+                econ_mask[7] = true;
+            }
+            // Action 8: Build/Upgrade Silo immediately when affordable, OR initiate ReserveSilo when viable!
+            if gold >= silo_cost {
+                if has_interior_spot || has_ready_silo {
+                    econ_mask[8] = true;
+                }
+            } else if cities >= 2 && silos < 4 {
+                let est_ticks = ((silo_cost - gold) as f64) / inc_rate;
+                if gold >= 300_000 || est_ticks <= 260.0 {
+                    econ_mask[8] = true;
+                }
+            }
+            // Action 9: Build NEW SAM immediately when affordable, OR initiate ReserveSAM when viable!
+            if gold >= sam_cost {
+                if front_sim::bots::find_best_sam_tile(sim, pid).is_some() || has_ready_sam {
+                    econ_mask[9] = true;
+                }
+            } else if cities >= 3 && sams < 6 {
+                let est_ticks = ((sam_cost - gold) as f64) / inc_rate;
+                if gold >= 450_000 || est_ticks <= 320.0 {
+                    econ_mask[9] = true;
+                }
+            }
+            // Action 10: Build Warship
+            if gold >= sim.unit_cost(pid, UnitType::Warship)
+                && p.owned_count(UnitType::Warship) < 4
+                && has_ready_port
+            {
+                econ_mask[10] = true;
+            }
+            // Action 11: Upgrade existing SAM (separate from Build NEW SAM!)
+            if gold >= sam_cost && has_ready_sam {
+                econ_mask[11] = true;
+            }
+            // Action 12: Initiate ReserveHydrogenBomb (when ready silo exists and fundable in reasonable time!)
+            if ready_silos > 0 && cities >= 4 && gold < hydro_cost {
+                let est_ticks = ((hydro_cost - gold) as f64) / inc_rate;
+                if gold >= 1_200_000 || est_ticks <= 450.0 {
+                    econ_mask[12] = true;
+                }
+            }
+            // Action 13: Initiate ReserveMIRV
+            if ready_silos > 0 && cities >= 7 && gold < mirv_cost {
+                let est_ticks = ((mirv_cost - gold) as f64) / inc_rate;
+                if gold >= 8_000_000 || est_ticks <= 700.0 {
+                    econ_mask[13] = true;
+                }
+            }
         }
-        if has_ready_fac {
-            econ_mask[6] = true;
-        }
-    }
-    if gold >= sim.unit_cost(pid, UnitType::DefensePost)
-        && p.owned_count(UnitType::City) >= 2
-        && p.owned_count(UnitType::DefensePost) < 4
-        && !p.border_tiles.is_empty()
-        && front_sim::bots::find_best_defense_post_tile(sim, pid).is_some()
-    {
-        econ_mask[7] = true;
-    }
-    if gold >= sim.unit_cost(pid, UnitType::MissileSilo) {
-        let has_ready_silo = sim.structures.iter().any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::MissileSilo);
-        if has_interior_spot || has_ready_silo {
-            econ_mask[8] = true;
-        }
-    }
-    if gold >= sim.unit_cost(pid, UnitType::SAMLauncher) {
-        let has_ready_sam = sim.structures.iter().any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::SAMLauncher);
-        if has_interior_spot || has_ready_sam {
-            econ_mask[9] = true;
-        }
-    }
-    if gold >= sim.unit_cost(pid, UnitType::Warship)
-        && p.owned_count(UnitType::Warship) < 4
-        && sim.structures.iter().any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
-    {
-        econ_mask[10] = true;
     }
 
-    // Special mask (Nukes + Diplomacy)
+    // Special mask (Nukes + Diplomacy, enforcing shared budget with active ReserveGoal!)
     let mut special_mask = [false; NUM_SPECIAL_ACTIONS];
     special_mask[0] = true; // No-op always legal
-    let can_atom = ready_silos > 0 && gold >= sim.unit_cost(pid, UnitType::AtomBomb);
-    let can_hydro = ready_silos > 0 && gold >= sim.unit_cost(pid, UnitType::HydrogenBomb);
-    let can_mirv = ready_silos > 0 && gold >= sim.unit_cost(pid, UnitType::MIRV);
+    let reserve_active = state.reserve_goal != ReserveGoal::None;
+    // Block Atom Bombs while actively reserving gold for SAM / Silo / Hydro / MIRV so budget isn't drained!
+    let can_atom = !reserve_active && ready_silos > 0 && gold >= sim.unit_cost(pid, UnitType::AtomBomb);
+    let can_hydro = ready_silos > 0
+        && gold >= hydro_cost
+        && matches!(state.reserve_goal, ReserveGoal::None | ReserveGoal::Hydro);
+    let can_mirv = ready_silos > 0
+        && gold >= mirv_cost
+        && matches!(state.reserve_goal, ReserveGoal::None | ReserveGoal::MIRV);
 
     for slot in 0..MAX_ENTITIES {
         if !entity_valid[slot] {

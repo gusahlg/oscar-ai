@@ -19,7 +19,7 @@ START_MAP_CH = 9
 START_LOCAL_DIM = 16
 START_CANDIDATES = 64
 
-GLOBAL_DIM = 64
+GLOBAL_DIM = 72
 MAX_ENTITIES = 16
 ENTITY_DIM = 32
 MAP_CH = 8
@@ -27,7 +27,7 @@ MAP_GRID = 16
 
 NUM_MIL_ACTIONS = 52
 NUM_RATIO_ACTIONS = 5
-NUM_ECON_ACTIONS = 11
+NUM_ECON_ACTIONS = 15
 NUM_SPECIAL_ACTIONS = 81
 
 
@@ -234,7 +234,12 @@ def export_fwai(model: nn.Module, path: str | Path) -> None:
 
 
 def load_fwai(model: nn.Module, path: str | Path) -> None:
-    tensors = {}
+    tensors = _read_fwai_tensors(path)
+    model.load_state_dict(tensors, strict=True)
+
+
+def _read_fwai_tensors(path: str | Path) -> Dict[str, torch.Tensor]:
+    tensors: Dict[str, torch.Tensor] = {}
     with open(path, "rb") as f:
         magic = f.read(4)
         assert magic == FWAI_MAGIC, f"Bad magic: {magic!r}"
@@ -248,4 +253,43 @@ def load_fwai(model: nn.Module, path: str | Path) -> None:
             total = int(np.prod(shape))
             arr = np.frombuffer(f.read(4 * total), dtype=np.float32).reshape(shape).copy()
             tensors[name] = torch.from_numpy(arr)
-    model.load_state_dict(tensors, strict=True)
+    return tensors
+
+
+def load_fwai_warmstart(
+    model: nn.Module, path: str | Path, reset_econ_reserve: bool = False
+) -> tuple[int, int]:
+    """Load `.fwai` weights with seamless partial-shape transfer (e.g., 64->72 global, 11->15 econ).
+    When `reset_econ_reserve=True`, softens pretrained economy logits and re-initializes reserve/SAM/Silo
+    rows (8, 9, 11, 12, 13, 14) so PPO immediately explores SAMs, Silos, H-Bombs, and MIRVs on Update 1!
+    """
+    src = _read_fwai_tensors(path)
+    dst = model.state_dict()
+    exact_cnt = 0
+    partial_cnt = 0
+    with torch.no_grad():
+        for k, d_t in dst.items():
+            if k not in src:
+                continue
+            s_t = src[k].to(device=d_t.device, dtype=d_t.dtype)
+            if s_t.shape == d_t.shape:
+                d_t.copy_(s_t)
+                exact_cnt += 1
+            elif s_t.ndim == d_t.ndim:
+                # Copy overlapping leading slices; keep new feature cols / new action rows zeroed!
+                d_t.zero_()
+                slices = tuple(slice(0, min(a, b)) for a, b in zip(s_t.shape, d_t.shape))
+                d_t[slices].copy_(s_t[slices])
+                partial_cnt += 1
+        if reset_econ_reserve and "econ_head.weight" in dst and "econ_head.bias" in dst:
+            w = dst["econ_head.weight"]
+            b = dst["econ_head.bias"]
+            # Soften sharp City-only logit dominance so reserve actions get immediate exploration!
+            w.mul_(0.55)
+            b.mul_(0.55)
+            for row in (8, 9, 11, 12, 13, 14):
+                if row < w.shape[0]:
+                    nn.init.normal_(w[row], mean=0.0, std=0.04)
+                    b[row].fill_(-1.5 if row == 14 else 0.0)
+    model.load_state_dict(dst, strict=True)
+    return exact_cnt, partial_cnt
