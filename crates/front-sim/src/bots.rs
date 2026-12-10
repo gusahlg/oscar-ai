@@ -1,0 +1,1292 @@
+use crate::rules;
+use crate::sim::GameSim;
+use crate::types::*;
+use rand::Rng;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum OpponentStyle {
+    /// Faithful OpenFront/FrontWars Bot/Tribe
+    Bot,
+    /// Faithful OpenFront/FrontWars Nation AI
+    Nation,
+    /// Good human player: 35-45% regen sweet spot, bot clearing, economy, basic nukes
+    GoodHuman,
+    /// Expert archetype 1: balanced grandmaster macro + encirclement + SAM/MIRV endgame
+    ExpertBalanced,
+    /// Expert archetype 2: aggressive tempo rusher & early PvP hunter
+    ExpertRushAggro,
+    /// Expert archetype 3: eco-boomer (ports/factories/cities/defense posts -> H-bomb/MIRV)
+    ExpertEcoBoomer,
+    /// Expert archetype 4: diplomatic opportunist (alliances, trade/train, backstab & 3rd-party pounce)
+    ExpertOpportunist,
+    /// Expert archetype 5: nuclear saturation & air-defense specialist
+    ExpertNukeControl,
+}
+
+impl OpponentStyle {
+    pub fn expert_archetypes() -> [OpponentStyle; 5] {
+        [
+            OpponentStyle::ExpertBalanced,
+            OpponentStyle::ExpertRushAggro,
+            OpponentStyle::ExpertEcoBoomer,
+            OpponentStyle::ExpertOpportunist,
+            OpponentStyle::ExpertNukeControl,
+        ]
+    }
+
+    pub fn is_expert(self) -> bool {
+        matches!(
+            self,
+            OpponentStyle::ExpertBalanced
+                | OpponentStyle::ExpertRushAggro
+                | OpponentStyle::ExpertEcoBoomer
+                | OpponentStyle::ExpertOpportunist
+                | OpponentStyle::ExpertNukeControl
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ScriptedBot {
+    pub player_id: PlayerId,
+    pub style: OpponentStyle,
+    pub cadence: Tick,
+    pub offset: Tick,
+    pub trigger_ratio: f64,
+    pub reserve_ratio: f64,
+    pub expand_ratio: f64,
+    pub aggro_bias: f64,
+    pub eco_bias: f64,
+    pub last_nuke_tick: Tick,
+    pub spawned: bool,
+}
+
+impl ScriptedBot {
+    pub fn new(player_id: PlayerId, style: OpponentStyle, rng: &mut impl Rng) -> Self {
+        let (cadence, trigger_ratio, reserve_ratio, expand_ratio, aggro_bias, eco_bias) = match style {
+            OpponentStyle::Bot => (
+                rng.gen_range(40..=80),
+                rng.gen_range(50..=60) as f64 / 100.0,
+                rng.gen_range(30..=40) as f64 / 100.0,
+                rng.gen_range(10..=20) as f64 / 100.0,
+                0.3,
+                0.0,
+            ),
+            OpponentStyle::Nation => (
+                rng.gen_range(35..=55),
+                rng.gen_range(48..=58) as f64 / 100.0,
+                rng.gen_range(30..=40) as f64 / 100.0,
+                rng.gen_range(15..=25) as f64 / 100.0,
+                0.55,
+                0.6,
+            ),
+            OpponentStyle::GoodHuman => (
+                rng.gen_range(12..=20),
+                rng.gen_range(42..=50) as f64 / 100.0,
+                rng.gen_range(28..=36) as f64 / 100.0,
+                rng.gen_range(22..=32) as f64 / 100.0,
+                0.70,
+                0.80,
+            ),
+            OpponentStyle::ExpertBalanced => (
+                rng.gen_range(6..=10),
+                rng.gen_range(40..=46) as f64 / 100.0,
+                rng.gen_range(28..=35) as f64 / 100.0,
+                rng.gen_range(26..=34) as f64 / 100.0,
+                0.85,
+                0.95,
+            ),
+            OpponentStyle::ExpertRushAggro => (
+                rng.gen_range(5..=9),
+                rng.gen_range(36..=44) as f64 / 100.0,
+                rng.gen_range(22..=30) as f64 / 100.0,
+                rng.gen_range(22..=30) as f64 / 100.0,
+                1.25,
+                0.70,
+            ),
+            OpponentStyle::ExpertEcoBoomer => (
+                rng.gen_range(6..=10),
+                rng.gen_range(44..=52) as f64 / 100.0,
+                rng.gen_range(34..=42) as f64 / 100.0,
+                rng.gen_range(28..=36) as f64 / 100.0,
+                0.65,
+                1.30,
+            ),
+            OpponentStyle::ExpertOpportunist => (
+                rng.gen_range(6..=10),
+                rng.gen_range(40..=48) as f64 / 100.0,
+                rng.gen_range(30..=38) as f64 / 100.0,
+                rng.gen_range(26..=34) as f64 / 100.0,
+                0.95,
+                0.95,
+            ),
+            OpponentStyle::ExpertNukeControl => (
+                rng.gen_range(6..=10),
+                rng.gen_range(42..=50) as f64 / 100.0,
+                rng.gen_range(32..=40) as f64 / 100.0,
+                rng.gen_range(26..=34) as f64 / 100.0,
+                0.80,
+                1.15,
+            ),
+        };
+        let offset = rng.gen_range(0..cadence.max(1));
+        Self {
+            player_id,
+            style,
+            cadence,
+            offset,
+            trigger_ratio,
+            reserve_ratio,
+            expand_ratio,
+            aggro_bias,
+            eco_bias,
+            last_nuke_tick: 0,
+            spawned: false,
+        }
+    }
+
+    pub fn pick_spawn_tile(&self, sim: &GameSim) -> Option<TileRef> {
+        if self.style == OpponentStyle::Bot || self.style == OpponentStyle::Nation {
+            return None; // random spawn
+        }
+        // Good & Expert humans evaluate 80 candidate tiles for coastal plains + low crowd density
+        let map = &sim.map;
+        if map.land_tiles.is_empty() {
+            return None;
+        }
+        let existing: Vec<TileRef> = sim
+            .players
+            .iter()
+            .skip(1)
+            .filter(|p| p.id != self.player_id && p.has_spawned)
+            .filter_map(|p| p.spawn_tile)
+            .collect();
+
+        let step = (map.land_tiles.len() / 100).max(1);
+        let mut best: Option<(f64, TileRef)> = None;
+        let min_d = map.scaled_radius(30.0);
+
+        for &t in map.land_tiles.iter().step_by(step) {
+            if sim.owner(t) != 0 {
+                continue;
+            }
+            let tt = map.terrain_type(t);
+            let mut score = match tt {
+                TerrainType::Plains => 3.0,
+                TerrainType::Highland => 1.0,
+                TerrainType::Mountain => -3.5,
+                _ => -10.0,
+            };
+
+            let (tx, ty) = map.coords(t);
+            let nx = (tx as f64) / (map.width as f64);
+            let ny = (ty as f64) / (map.height as f64);
+            // Periphery preference (not dead center)
+            let center_dist = ((nx - 0.5).powi(2) + (ny - 0.5).powi(2)).sqrt();
+            score += center_dist * 2.5;
+
+            // Count local plains & shore within radius
+            let scan_r = map.scaled_radius(14.0).round().max(3.0) as i32;
+            let mut land_n = 0;
+            let mut plains_n = 0;
+            let mut water_n = 0;
+            for dy in (-scan_r..=scan_r).step_by((scan_r / 2).max(1) as usize) {
+                for dx in (-scan_r..=scan_r).step_by((scan_r / 2).max(1) as usize) {
+                    let x = (tx as i32 + dx).clamp(0, map.width as i32 - 1) as u32;
+                    let y = (ty as i32 + dy).clamp(0, map.height as i32 - 1) as u32;
+                    let tr = map.tile_ref(x, y);
+                    if map.is_land(tr) {
+                        land_n += 1;
+                        if map.terrain_type(tr) == TerrainType::Plains {
+                            plains_n += 1;
+                        }
+                    } else if map.is_ocean(tr) {
+                        water_n += 1;
+                    }
+                }
+            }
+            score += (land_n as f64) * 0.25 + (plains_n as f64) * 0.3;
+            if water_n > 0 && water_n < land_n {
+                score += if self.style == OpponentStyle::ExpertEcoBoomer { 3.5 } else { 2.0 };
+            }
+
+            // Distance to already claimed spawns
+            if !existing.is_empty() {
+                let mut nearest = f64::INFINITY;
+                for &e in &existing {
+                    let d = (map.dist_sq(t, e) as f64).sqrt();
+                    if d < nearest {
+                        nearest = d;
+                    }
+                }
+                if nearest < min_d {
+                    score -= 10.0;
+                } else {
+                    score += (nearest / (min_d * 3.0)).min(2.5) * 2.0;
+                }
+            }
+
+            if best.map_or(true, |(bs, _)| score > bs) {
+                best = Some((score, t));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    pub fn act(&mut self, sim: &mut GameSim) {
+        let pid = self.player_id;
+        if sim.done {
+            return;
+        }
+        if sim.spawn_phase_active {
+            if !self.spawned {
+                self.spawned = true;
+                if let Some(tile) = self.pick_spawn_tile(sim) {
+                    if !sim.spawn_player_at(pid, tile) {
+                        sim.spawn_player_random(pid);
+                    }
+                } else {
+                    sim.spawn_player_random(pid);
+                }
+            }
+            return;
+        }
+
+        if !sim.players[pid as usize].alive {
+            return;
+        }
+        if (sim.tick + self.offset) % self.cadence != 0 {
+            return;
+        }
+
+        match self.style {
+            OpponentStyle::Bot => self.act_bot(sim),
+            OpponentStyle::Nation => self.act_nation(sim),
+            OpponentStyle::GoodHuman => self.act_good_or_expert(sim, false),
+            _ => self.act_good_or_expert(sim, true),
+        }
+    }
+
+    fn act_bot(&mut self, sim: &mut GameSim) {
+        let pid = self.player_id;
+        // Accept alliance requests freely
+        let reqs: Vec<PlayerId> = sim
+            .alliance_requests
+            .iter()
+            .filter(|r| r.to == pid)
+            .map(|r| r.from)
+            .collect();
+        for from in reqs {
+            sim.apply_action(pid, GameAction::AllianceRequest { target: from });
+        }
+
+        let max_t = sim.max_troops(pid);
+        let troops = sim.players[pid as usize].troops;
+        let nbrs = sim.border_neighbors(pid);
+
+        // Expand into Terra Nullius first
+        if nbrs.contains_key(&0) {
+            let send = (troops - max_t * self.expand_ratio).max(troops * 0.25);
+            if send >= 100.0 {
+                sim.apply_action(
+                    pid,
+                    GameAction::Attack {
+                        target: 0,
+                        troops: send as u64,
+                    },
+                );
+            }
+            return;
+        }
+
+        if troops / max_t.max(1.0) < self.trigger_ratio {
+            return;
+        }
+        let send = (troops - max_t * self.reserve_ratio).max(0.0) as u64;
+        if send < 200 {
+            return;
+        }
+
+        // Retaliate against largest incoming attacker
+        let incoming = sim.incoming_attacks_map(pid);
+        if let Some((&atk_id, _)) = incoming.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+            if nbrs.contains_key(&atk_id) && !sim.is_allied(pid, atk_id) {
+                sim.apply_action(pid, GameAction::Attack { target: atk_id, troops: send });
+                return;
+            }
+        }
+
+        // Otherwise pick weakest non-friendly neighbor
+        let target = nbrs
+            .keys()
+            .copied()
+            .filter(|&id| id != 0 && !sim.is_allied(pid, id) && sim.players[id as usize].alive)
+            .min_by(|&a, &b| sim.players[a as usize].troops.total_cmp(&sim.players[b as usize].troops));
+
+        if let Some(tid) = target {
+            if sim.players[tid as usize].player_type == PlayerType::Bot || sim.rng.gen_bool(0.5) {
+                sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+            }
+        }
+    }
+
+    fn act_nation(&mut self, sim: &mut GameSim) {
+        let pid = self.player_id;
+        // Handle incoming alliance requests selectively
+        let reqs: Vec<PlayerId> = sim
+            .alliance_requests
+            .iter()
+            .filter(|r| r.to == pid)
+            .map(|r| r.from)
+            .collect();
+        for from in reqs {
+            if !sim.players[from as usize].is_traitor(sim.tick)
+                && sim.players[pid as usize].relation(from) >= 0.0
+                && sim.alliances.iter().filter(|a| a.a == pid || a.b == pid).count() < 2
+            {
+                sim.apply_action(pid, GameAction::AllianceRequest { target: from });
+            }
+        }
+
+        // Economy buildings (Nation ratio-driven)
+        self.try_nation_structures(sim);
+
+        // Attacks
+        let max_t = sim.max_troops(pid);
+        let troops = sim.players[pid as usize].troops;
+        let nbrs = sim.border_neighbors(pid);
+
+        if nbrs.contains_key(&0) && troops / max_t.max(1.0) > 0.25 {
+            let send = (troops - max_t * self.expand_ratio).max(troops * 0.2) as u64;
+            sim.apply_action(pid, GameAction::Attack { target: 0, troops: send });
+            return;
+        }
+
+        if troops / max_t.max(1.0) < self.trigger_ratio {
+            return;
+        }
+
+        let send = (troops - max_t * self.reserve_ratio).max(0.0) as u64;
+        if send < 500 {
+            return;
+        }
+
+        // Priority: weak Bot -> incoming retaliate -> weakest non-ally neighbor
+        let weak_bot = nbrs
+            .keys()
+            .copied()
+            .filter(|&id| {
+                id != 0
+                    && sim.players[id as usize].alive
+                    && sim.players[id as usize].player_type == PlayerType::Bot
+                    && !sim.is_allied(pid, id)
+            })
+            .min_by(|&a, &b| sim.players[a as usize].troops.total_cmp(&sim.players[b as usize].troops));
+
+        if let Some(tid) = weak_bot {
+            sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+            return;
+        }
+
+        let incoming = sim.incoming_attacks_map(pid);
+        if let Some((&atk_id, _)) = incoming.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+            if nbrs.contains_key(&atk_id) && !sim.is_allied(pid, atk_id) {
+                sim.apply_action(pid, GameAction::Attack { target: atk_id, troops: send });
+                return;
+            }
+        }
+
+        let target = nbrs
+            .keys()
+            .copied()
+            .filter(|&id| id != 0 && sim.players[id as usize].alive && !sim.is_allied(pid, id))
+            .min_by(|&a, &b| sim.players[a as usize].troops.total_cmp(&sim.players[b as usize].troops));
+
+        if let Some(tid) = target {
+            if sim.players[tid as usize].troops < troops * 1.15 {
+                sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+            }
+        }
+
+        // Atom bomb if has ready silo and gold
+        if sim.tick >= self.last_nuke_tick + 120 && sim.players[pid as usize].gold >= sim.unit_cost(pid, UnitType::AtomBomb) {
+            if let Some(tile) = find_best_nuke_target(sim, pid, None, false) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::AtomBomb, tile }) {
+                    self.last_nuke_tick = sim.tick;
+                }
+            }
+        }
+    }
+
+    fn try_nation_structures(&self, sim: &mut GameSim) {
+        let pid = self.player_id;
+        let gold = sim.players[pid as usize].gold;
+        let cities = sim.players[pid as usize].owned_count(UnitType::City);
+        let ports = sim.players[pid as usize].owned_count(UnitType::Port);
+        let factories = sim.players[pid as usize].owned_count(UnitType::Factory);
+        let silos = sim.players[pid as usize].owned_count(UnitType::MissileSilo);
+        let sams = sim.players[pid as usize].owned_count(UnitType::SAMLauncher);
+
+        let city_cost = sim.unit_cost(pid, UnitType::City);
+        if gold >= city_cost && (cities == 0 || cities <= ports + factories) {
+            if let Some(t) = find_best_interior_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::City, tile: t }) {
+                    return;
+                }
+            }
+        }
+        let port_cost = sim.unit_cost(pid, UnitType::Port);
+        if gold >= port_cost && (ports as f64) < (cities as f64) * 0.75 + 1.0 {
+            if let Some(t) = find_best_port_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Port, tile: t }) {
+                    return;
+                }
+            }
+        }
+        let fac_cost = sim.unit_cost(pid, UnitType::Factory);
+        if gold >= fac_cost && (factories as f64) < (cities as f64) * 0.75 {
+            if let Some(t) = find_best_factory_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Factory, tile: t }) {
+                    return;
+                }
+            }
+        }
+        if gold >= sim.unit_cost(pid, UnitType::MissileSilo) && silos == 0 && cities >= 2 {
+            if let Some(t) = find_best_interior_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::MissileSilo, tile: t }) {
+                    return;
+                }
+            }
+        }
+        if gold >= sim.unit_cost(pid, UnitType::SAMLauncher) && sams < (cities / 3).max(1) && cities >= 3 {
+            if let Some(t) = find_best_sam_tile(sim, pid) {
+                let _ = sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::SAMLauncher, tile: t });
+            }
+        }
+    }
+
+    /// GoodHuman & 5 distinct ExpertHuman archetypes!
+    fn act_good_or_expert(&mut self, sim: &mut GameSim, is_expert: bool) {
+        let pid = self.player_id;
+        let max_t = sim.max_troops(pid);
+        let troops = sim.players[pid as usize].troops;
+        let troop_ratio = troops / max_t.max(1.0);
+        let nbrs = sim.border_neighbors(pid);
+        let incoming = sim.incoming_attacks_map(pid);
+        let outgoing = sim.outgoing_attacks_map(pid);
+        let total_incoming: f64 = incoming.values().sum();
+
+        // 1. Retreat micro (Experts cancel stalled hopeless PvP attacks to save 75% troops)
+        if is_expert {
+            let mut to_cancel = Vec::new();
+            for atk in &sim.attacks {
+                if atk.active && atk.attacker == pid && atk.target != 0 && !atk.retreating {
+                    let def_t = sim.players[atk.target as usize].troops;
+                    if atk.troops * 3.5 < def_t && total_incoming > troops * 0.25 {
+                        to_cancel.push(atk.target);
+                    }
+                }
+            }
+            for t in to_cancel {
+                sim.apply_action(pid, GameAction::CancelAttack { target: t });
+            }
+        }
+
+        // 2. Strategic Diplomacy (Experts form smart alliances & time betrayals)
+        if is_expert && !sim.config.disable_alliances {
+            self.handle_expert_diplomacy(sim, &nbrs);
+        }
+
+        // 3. Defense against active incoming attacks (counter-attacking cancels enemy attack 1-for-1!)
+        if total_incoming > troops * 0.15 {
+            if let Some((&atk_id, &inc_t)) = incoming.iter().max_by(|a, b| a.1.total_cmp(b.1)) {
+                if nbrs.contains_key(&atk_id) && !sim.is_allied(pid, atk_id) {
+                    let counter = (inc_t * 1.1).min(troops * 0.55) as u64;
+                    if counter >= 200 {
+                        sim.apply_action(pid, GameAction::Attack { target: atk_id, troops: counter });
+                    }
+                }
+            }
+        }
+
+        // 4. Economy & Infrastructure (Cities, Ports, Factories, Defense Posts, Warships, Silos, SAMs)
+        self.handle_human_economy(sim, is_expert, &nbrs, total_incoming);
+
+        // 5. Nuclear Warfare (Atom, H-Bomb, MIRV endgame!)
+        self.handle_human_nukes(sim, is_expert);
+
+        // 6. Optimal Expansion & Combat (hover around 42.2% peak troop growth!)
+        // Early TN expansion: send controlled waves so troops stay near 32-45% sweet spot!
+        if nbrs.contains_key(&0) {
+            let active_tn = outgoing.get(&0).copied().unwrap_or(0.0);
+            let target_floor = if sim.tick < sim.start_tick + 300 { 0.28 } else { self.expand_ratio };
+            if troop_ratio > target_floor + 0.08 && active_tn < troops * 0.35 {
+                let wave_frac = if is_expert { 0.22 } else { 0.28 };
+                let send = ((troops - max_t * target_floor).max(troops * wave_frac)).min(troops * 0.38) as u64;
+                if send >= 200 {
+                    sim.apply_action(pid, GameAction::Attack { target: 0, troops: send });
+                }
+            }
+            // Don't skip easy bot kills if we're already over peak regen!
+            if troop_ratio < 0.52 {
+                return;
+            }
+        }
+
+        // Score every bordering non-allied enemy!
+        let mut best_target: Option<(f64, PlayerId, f64)> = None;
+        for (&tid, &shared_border) in &nbrs {
+            if tid == 0 || !sim.players[tid as usize].alive || sim.is_allied(pid, tid) {
+                continue;
+            }
+            let tp = &sim.players[tid as usize];
+            let my_out = outgoing.get(&tid).copied().unwrap_or(0.0);
+            if my_out > troops * 0.45 {
+                continue; // already committing hard here
+            }
+
+            let def_troops = tp.troops.max(100.0);
+            let ratio = troops / def_troops;
+            let density = def_troops / (tp.num_tiles_owned.max(1) as f64);
+            let mut score = ratio.ln() * 2.5 - (density / 500.0).min(2.5);
+
+            // Huge bonus for bots (easy expansion + 0.7/0.8 loss discount + 100% gold loot)
+            if tp.player_type == PlayerType::Bot {
+                score += 3.0;
+            }
+            // Huge bonus for traitors (0.5x defense!)
+            if tp.is_traitor(sim.tick) {
+                score += 4.0;
+            }
+            // Expert bonus: encirclement progress!
+            if is_expert {
+                let enc = sim.encirclement_fraction(pid, tid) as f64;
+                score += enc * 4.5;
+                // Third-party opportunism: target is already fighting someone else!
+                let target_under_attack: f64 = sim
+                    .attacks
+                    .iter()
+                    .filter(|a| a.active && a.target == tid && a.attacker != pid)
+                    .map(|a| a.troops)
+                    .sum();
+                if target_under_attack > def_troops * 0.25 {
+                    score += 3.2;
+                }
+                // Penalize targets fortified with Defense Posts on our border unless we outnumber heavily
+                let target_dps = sim
+                    .structures
+                    .iter()
+                    .filter(|s| s.is_ready() && s.owner == tid && s.unit_type == UnitType::DefensePost)
+                    .count();
+                if target_dps > 0 && ratio < 2.2 {
+                    score -= 1.8;
+                }
+            }
+            score += (shared_border as f64).ln_1p() * 0.35;
+            score *= self.aggro_bias;
+
+            // Choose disciplined attack fraction (never full-send unless guaranteed kill or endgame sweep)
+            let desired_frac = if tp.player_type == PlayerType::Bot && ratio > 2.0 {
+                0.22
+            } else if ratio > 3.5 || tp.is_traitor(sim.tick) {
+                0.38
+            } else if ratio > 1.6 {
+                0.30
+            } else {
+                0.20
+            };
+
+            if best_target.map_or(true, |(bs, _, _)| score > bs) {
+                best_target = Some((score, tid, desired_frac));
+            }
+        }
+
+        let min_trigger = if total_incoming > 0.0 {
+            self.trigger_ratio + 0.08
+        } else {
+            self.trigger_ratio
+        };
+
+        if let Some((score, tid, frac)) = best_target {
+            let tp = &sim.players[tid as usize];
+            let ratio = troops / tp.troops.max(100.0);
+            let strong_opportunity = score > 2.8 && ratio > 1.35 && troop_ratio > 0.34;
+            let ready_to_push = troop_ratio >= min_trigger && (ratio > 1.05 || tp.player_type == PlayerType::Bot || troop_ratio > 0.72);
+            if strong_opportunity || ready_to_push {
+                let send = (troops * frac).min((troops - max_t * self.reserve_ratio * 0.7).max(troops * 0.15)) as u64;
+                if send >= 300 {
+                    sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+                    return;
+                }
+            }
+        }
+
+        // 7. Amphibious boat expansion / raiding if land-locked or booming past 65% troops!
+        if is_expert && troop_ratio > 0.58 && sim.boats.iter().filter(|b| b.alive && b.owner == pid).count() < 2 {
+            // Find weak coastal target or unclaimed shore
+            let mut best_shore: Option<(f64, TileRef)> = None;
+            let step = (sim.map.shore_tiles.len() / 60).max(1);
+            for &sh in sim.map.shore_tiles.iter().step_by(step) {
+                let ow = sim.owner(sh);
+                if ow == pid || (ow != 0 && sim.is_allied(pid, ow)) {
+                    continue;
+                }
+                let s = if ow == 0 {
+                    3.0
+                } else if sim.players[ow as usize].player_type == PlayerType::Bot {
+                    2.5
+                } else if sim.players[ow as usize].troops < troops * 0.5 {
+                    2.0
+                } else {
+                    -1.0
+                };
+                if s > 0.0 && best_shore.map_or(true, |(bs, _)| s > bs) {
+                    best_shore = Some((s, sh));
+                }
+            }
+            if let Some((_, dst_tile)) = best_shore {
+                let send = (troops * 0.22) as u64;
+                if send >= 500 {
+                    sim.apply_action(pid, GameAction::BoatAttack { dst_tile, troops: send });
+                }
+            }
+        }
+    }
+
+    fn handle_expert_diplomacy(&self, sim: &mut GameSim, nbrs: &std::collections::HashMap<PlayerId, u32>) {
+        let pid = self.player_id;
+        let my_tiles = sim.players[pid as usize].num_tiles_owned;
+        let my_troops = sim.players[pid as usize].troops;
+        let non_fallout = sim.non_fallout_land().max(1) as f64;
+        let land_share = (my_tiles as f64) / non_fallout;
+        let alive_humans = sim
+            .players
+            .iter()
+            .skip(1)
+            .filter(|q| q.alive && q.player_type != PlayerType::Bot)
+            .count();
+        let active_allies = sim.alliances.iter().filter(|a| a.a == pid || a.b == pid).count();
+
+        // Real humans never sign permanent peace treaties in a 1v1 or final-2 showdown!
+        if alive_humans <= 2 {
+            let my_allies: Vec<PlayerId> = sim
+                .alliances
+                .iter()
+                .filter_map(|a| {
+                    if a.a == pid {
+                        Some(a.b)
+                    } else if a.b == pid {
+                        Some(a.a)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for al in my_allies {
+                if sim.players[al as usize].player_type != PlayerType::Bot
+                    && sim.players[al as usize].troops < my_troops * 1.15
+                {
+                    sim.apply_action(pid, GameAction::BreakAlliance { target: al });
+                    break;
+                }
+            }
+            return;
+        }
+
+        // Accept beneficial alliance requests in 3+ player FFA only if neither side is running away with the game
+        let reqs: Vec<PlayerId> = sim
+            .alliance_requests
+            .iter()
+            .filter(|r| r.to == pid)
+            .map(|r| r.from)
+            .collect();
+        for from in reqs {
+            let from_share = (sim.players[from as usize].num_tiles_owned as f64) / non_fallout;
+            if active_allies < 1
+                && land_share < 0.38
+                && from_share < 0.35
+                && !sim.players[from as usize].is_traitor(sim.tick)
+                && sim.players[from as usize].player_type != PlayerType::Bot
+                && sim.players[from as usize].troops > my_troops * 0.7
+            {
+                sim.apply_action(pid, GameAction::AllianceRequest { target: from });
+            }
+        }
+
+        // Opportunist & EcoBoomer proactively ally a strong neighbor to secure 1 flank + trade/train gold
+        if matches!(self.style, OpponentStyle::ExpertOpportunist | OpponentStyle::ExpertEcoBoomer)
+            && active_allies == 0
+            && land_share < 0.35
+            && sim.tick > sim.start_tick + 150
+        {
+            if let Some(&strong_nbr) = nbrs
+                .keys()
+                .filter(|&&id| {
+                    id != 0
+                        && sim.players[id as usize].alive
+                        && sim.players[id as usize].player_type != PlayerType::Bot
+                        && !sim.players[id as usize].is_traitor(sim.tick)
+                        && !sim.is_allied(pid, id)
+                        && ((sim.players[id as usize].num_tiles_owned as f64) / non_fallout) < 0.35
+                        && sim.players[id as usize].troops > my_troops * 0.85
+                })
+                .max_by(|&&a, &&b| sim.players[a as usize].troops.total_cmp(&sim.players[b as usize].troops))
+            {
+                sim.apply_action(pid, GameAction::AllianceRequest { target: strong_nbr });
+            }
+        }
+
+        // Break alliance cleanly when ready to close the game (> 42% land) or ally is running away (> 42% land)
+        if land_share > 0.42 {
+            let my_allies: Vec<PlayerId> = sim
+                .alliances
+                .iter()
+                .filter_map(|a| {
+                    if a.a == pid {
+                        Some(a.b)
+                    } else if a.b == pid {
+                        Some(a.a)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for al in my_allies {
+                if sim.players[al as usize].troops < my_troops * 0.80 {
+                    sim.apply_action(pid, GameAction::BreakAlliance { target: al });
+                    break;
+                }
+            }
+        } else {
+            // Also break alliance if ally is about to win!
+            let runaway_ally: Option<PlayerId> = sim.alliances.iter().find_map(|a| {
+                let other = if a.a == pid {
+                    a.b
+                } else if a.b == pid {
+                    a.a
+                } else {
+                    return None;
+                };
+                if ((sim.players[other as usize].num_tiles_owned as f64) / non_fallout) > 0.42 {
+                    Some(other)
+                } else {
+                    None
+                }
+            });
+            if let Some(al) = runaway_ally {
+                sim.apply_action(pid, GameAction::BreakAlliance { target: al });
+            }
+        }
+    }
+
+    fn handle_human_economy(
+        &self,
+        sim: &mut GameSim,
+        is_expert: bool,
+        nbrs: &std::collections::HashMap<PlayerId, u32>,
+        total_incoming: f64,
+    ) {
+        let pid = self.player_id;
+        let gold = sim.players[pid as usize].gold;
+        if gold < 50_000 {
+            return;
+        }
+
+        let cities = sim.players[pid as usize].owned_count(UnitType::City);
+        let ports = sim.players[pid as usize].owned_count(UnitType::Port);
+        let factories = sim.players[pid as usize].owned_count(UnitType::Factory);
+        let dps = sim.players[pid as usize].owned_count(UnitType::DefensePost);
+        let silos = sim.players[pid as usize].owned_count(UnitType::MissileSilo);
+        let sams = sim.players[pid as usize].owned_count(UnitType::SAMLauncher);
+        let warships = sim.players[pid as usize].owned_count(UnitType::Warship);
+
+        // 1. Emergency Defense Post ONLY once economy has started (>= 2 cities) and under serious attack
+        let dp_cost = sim.unit_cost(pid, UnitType::DefensePost);
+        if is_expert && cities >= 2 && total_incoming > sim.players[pid as usize].troops * 0.28 && gold >= dp_cost && dps < 4 {
+            if let Some(t) = find_best_defense_post_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile: t }) {
+                    return;
+                }
+            }
+        }
+
+        // 2. First City ASAP (massively boosts max_troops and peak regen!)
+        let city_cost = sim.unit_cost(pid, UnitType::City);
+        if cities == 0 && gold >= city_cost {
+            if let Some(t) = find_best_interior_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::City, tile: t }) {
+                    return;
+                }
+            }
+        }
+
+        // 3. Economic compounding: Port (if coastal) & Factory (if >= 1 city)
+        let port_cost = sim.unit_cost(pid, UnitType::Port);
+        let desired_ports = if self.style == OpponentStyle::ExpertEcoBoomer {
+            (cities + 2).min(6)
+        } else {
+            (cities + 1).min(4)
+        };
+        if ports < desired_ports && gold >= port_cost {
+            if let Some(t) = find_best_port_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Port, tile: t }) {
+                    return;
+                }
+            } else if ports > 0 {
+                // Upgrade existing port
+                if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::Port) {
+                    if sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid }) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        let fac_cost = sim.unit_cost(pid, UnitType::Factory);
+        let desired_facs = if self.style == OpponentStyle::ExpertEcoBoomer {
+            (cities + 1).min(5)
+        } else {
+            cities.min(4)
+        };
+        if cities >= 1 && factories < desired_facs && gold >= fac_cost {
+            if let Some(t) = find_best_factory_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Factory, tile: t }) {
+                    return;
+                }
+            }
+        }
+
+        // 4. Warship to protect trade lanes / raid enemy trade
+        let ws_cost = sim.unit_cost(pid, UnitType::Warship);
+        if is_expert && ports >= 1 && warships < ports.min(3) && gold >= ws_cost {
+            if let Some(p_tile) = sim
+                .structures
+                .iter()
+                .find(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::Port)
+                .map(|s| s.tile)
+            {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Warship, tile: p_tile }) {
+                    return;
+                }
+            }
+        }
+
+        // 5. Missile Silo + SAM umbrella (critical mid-to-late game)
+        let silo_cost = sim.unit_cost(pid, UnitType::MissileSilo);
+        let target_silos = if self.style == OpponentStyle::ExpertNukeControl { 3 } else { 1 };
+        if cities >= 2 && silos < target_silos && gold >= silo_cost {
+            if let Some(t) = find_best_interior_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::MissileSilo, tile: t }) {
+                    return;
+                }
+            }
+        }
+
+        let sam_cost = sim.unit_cost(pid, UnitType::SAMLauncher);
+        let target_sams = if matches!(
+            self.style,
+            OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertEcoBoomer
+        ) {
+            (cities / 2).clamp(1, 4)
+        } else {
+            (cities / 3).clamp(1, 3)
+        };
+        if is_expert && cities >= 3 && sams < target_sams && gold >= sam_cost {
+            if let Some(t) = find_best_sam_tile(sim, pid) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::SAMLauncher, tile: t }) {
+                    return;
+                }
+            }
+        }
+
+        // 6. Scale Cities (keep building/upgrading cities when gold allows, unless saving for H-bomb/MIRV)
+        let saving_for_nuke = is_expert
+            && silos >= 1
+            && cities >= 4
+            && matches!(
+                self.style,
+                OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertEcoBoomer
+            )
+            && gold < sim.unit_cost(pid, UnitType::HydrogenBomb);
+
+        if !saving_for_nuke && gold >= city_cost && cities < 12 {
+            if let Some(t) = find_best_interior_tile(sim, pid) {
+                let _ = sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::City, tile: t });
+            } else if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::City) {
+                let _ = sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid });
+            }
+        } else if is_expert && dps < 2 && nbrs.len() >= 2 && gold >= dp_cost && cities >= 2 {
+            if let Some(t) = find_best_defense_post_tile(sim, pid) {
+                let _ = sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile: t });
+            }
+        }
+    }
+
+    fn handle_human_nukes(&mut self, sim: &mut GameSim, is_expert: bool) {
+        let pid = self.player_id;
+        let has_ready_silo = sim
+            .structures
+            .iter()
+            .any(|s| s.is_ready() && s.owner == pid && s.unit_type == UnitType::MissileSilo);
+        if !has_ready_silo {
+            return;
+        }
+        let cd = if self.style == OpponentStyle::ExpertNukeControl { 45 } else { 85 };
+        if sim.tick < self.last_nuke_tick + cd {
+            return;
+        }
+        let gold = sim.players[pid as usize].gold;
+
+        // 1. MIRV against the single strongest threat when affordable!
+        let mirv_cost = sim.unit_cost(pid, UnitType::MIRV);
+        if is_expert && gold >= mirv_cost {
+            if let Some(leader) = find_strongest_enemy(sim, pid) {
+                if sim.players[leader as usize].num_tiles_owned > sim.non_fallout_land() / 7 {
+                    if let Some(tile) = find_best_nuke_target(sim, pid, Some(leader), false) {
+                        if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::MIRV, tile }) {
+                            self.last_nuke_tick = sim.tick;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Hydrogen Bomb against dense enemy city cluster (avoid SAMs!)
+        let hydro_cost = sim.unit_cost(pid, UnitType::HydrogenBomb);
+        if is_expert && gold >= hydro_cost {
+            if let Some(tile) = find_best_nuke_target(sim, pid, None, true) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::HydrogenBomb, tile }) {
+                    self.last_nuke_tick = sim.tick;
+                    return;
+                }
+            }
+        }
+
+        // 3. Tactical Atom Bomb against enemy defense post / silo / city cluster
+        let atom_cost = sim.unit_cost(pid, UnitType::AtomBomb);
+        let atom_reserve = if is_expert { atom_cost * 2 } else { atom_cost };
+        if gold >= atom_reserve {
+            if let Some(tile) = find_best_nuke_target(sim, pid, None, true) {
+                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::AtomBomb, tile }) {
+                    self.last_nuke_tick = sim.tick;
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Shared High-Precision Tactical Placement & Targeting Helpers (Public!)
+// =========================================================================
+
+pub fn find_strongest_enemy(sim: &GameSim, pid: PlayerId) -> Option<PlayerId> {
+    sim.players
+        .iter()
+        .skip(1)
+        .filter(|p| p.alive && p.id != pid && p.player_type != PlayerType::Bot && !sim.is_allied(pid, p.id))
+        .max_by(|a, b| a.num_tiles_owned.cmp(&b.num_tiles_owned))
+        .map(|p| p.id)
+}
+
+pub fn find_upgradable_structure(sim: &GameSim, pid: PlayerId, ut: UnitType) -> Option<u32> {
+    sim.structures
+        .iter()
+        .filter(|s| s.is_ready() && s.owner == pid && s.unit_type == ut)
+        .min_by_key(|s| s.level)
+        .map(|s| s.id)
+}
+
+/// Optimal safe interior tile for City / Missile Silo: far from hostile borders, respecting 15-tile spacing.
+pub fn find_best_interior_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> {
+    let candidates = sim.sample_owned_tiles(pid, 40);
+    if candidates.is_empty() {
+        return None;
+    }
+    let min_d = sim.map.scaled_radius(15.0);
+    let min_d2 = (min_d * min_d) as i64;
+    let bt = &sim.players[pid as usize].border_tiles;
+    let b_step = (bt.len() / 24).max(1);
+
+    let mut best: Option<(f64, TileRef)> = None;
+    for &t in &candidates {
+        if sim.structures.iter().any(|s| s.alive && sim.map.dist_sq(s.tile, t) < min_d2) {
+            continue;
+        }
+        // Maximize minimum distance to border (safety!) + bonus for mountain/highland protection
+        let mut min_b_d2 = i64::MAX;
+        for &b in bt.iter().step_by(b_step) {
+            let d2 = sim.map.dist_sq(t, b);
+            if d2 < min_b_d2 {
+                min_b_d2 = d2;
+            }
+        }
+        let mut score = (min_b_d2 as f64).sqrt();
+        // Slight bonus for proximity to own existing cities/factories (for rail links!)
+        let max_rail = sim.map.scaled_radius(80.0);
+        let near_rail = sim
+            .structures
+            .iter()
+            .filter(|s| {
+                s.alive
+                    && s.owner == pid
+                    && matches!(s.unit_type, UnitType::City | UnitType::Factory | UnitType::Port)
+                    && (sim.map.dist_sq(s.tile, t) as f64).sqrt() <= max_rail
+            })
+            .count();
+        score += (near_rail.min(4) as f64) * 3.0;
+        if best.map_or(true, |(bs, _)| score > bs) {
+            best = Some((score, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Optimal coastal Port tile: valid shore (ocean shore in FrontWars), spaced >= 15, near core cities.
+pub fn find_best_port_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> {
+    let require_ocean = sim.config.ruleset == Ruleset::FrontWars;
+    let valid_shores: Vec<TileRef> = sim
+        .map
+        .shore_tiles
+        .iter()
+        .copied()
+        .filter(|&t| sim.owner(t) == pid && (!require_ocean || sim.map.is_ocean_shore(t)))
+        .collect();
+    if valid_shores.is_empty() {
+        return None;
+    }
+    let step = (valid_shores.len() / 64).max(1);
+    let min_d2 = (sim.map.scaled_radius(15.0).powi(2)) as i64;
+    let (cx, cy) = sim.players[pid as usize].centroid();
+
+    let mut best: Option<(f64, TileRef)> = None;
+    for &t in valid_shores.iter().step_by(step) {
+        if sim.structures.iter().any(|s| s.alive && sim.map.dist_sq(s.tile, t) < min_d2) {
+            continue;
+        }
+        let (tx, ty) = sim.map.coords(t);
+        let dist_centroid = ((tx as f64 - cx).powi(2) + (ty as f64 - cy).powi(2)).sqrt();
+        // Prefer ocean shore close to core cities (for rail hub linkage & SAM coverage!)
+        let score = (if sim.map.is_ocean_shore(t) { 10.0 } else { 0.0 }) - dist_centroid * 0.05;
+        if best.map_or(true, |(bs, _)| score > bs) {
+            best = Some((score, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Optimal Factory tile: maximizes number of own/allied Cities & Ports within rail range!
+pub fn find_best_factory_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> {
+    let candidates = sim.sample_owned_tiles(pid, 40);
+    if candidates.is_empty() {
+        return None;
+    }
+    let min_d2 = (sim.map.scaled_radius(15.0).powi(2)) as i64;
+    let rail_r = sim.map.scaled_radius(match sim.config.ruleset {
+        Ruleset::FrontWars => 80.0,
+        Ruleset::OpenFront => 110.0,
+    });
+    let rail_r2 = (rail_r * rail_r) as i64;
+
+    let mut best: Option<(f64, TileRef)> = None;
+    for &t in &candidates {
+        if sim.structures.iter().any(|s| s.alive && sim.map.dist_sq(s.tile, t) < min_d2) {
+            continue;
+        }
+        let mut score = 0.0;
+        for s in &sim.structures {
+            if !s.alive || !matches!(s.unit_type, UnitType::City | UnitType::Port) {
+                continue;
+            }
+            if s.owner != pid && !sim.is_allied(pid, s.owner) && !sim.can_trade(pid, s.owner) {
+                continue;
+            }
+            let d2 = sim.map.dist_sq(s.tile, t);
+            if d2 >= min_d2 && d2 <= rail_r2 {
+                score += if sim.is_allied(pid, s.owner) {
+                    3.0
+                } else if s.owner == pid {
+                    2.0
+                } else {
+                    1.5
+                } * (s.level as f64);
+            }
+        }
+        if best.map_or(true, |(bs, _)| score > bs) {
+            best = Some((score, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Optimal Defense Post tile: on our border facing the strongest hostile neighbor (or active attacker)!
+pub fn find_best_defense_post_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> {
+    let bt = &sim.players[pid as usize].border_tiles;
+    if bt.is_empty() {
+        return None;
+    }
+    let min_d2 = (sim.map.scaled_radius(15.0).powi(2)) as i64;
+    let dp_r2 = (sim.map.scaled_radius(28.0).powi(2)) as i64;
+    let incoming = sim.incoming_attacks_map(pid);
+    let step = (bt.len() / 40).max(1);
+    let mut nbuf = [0u32; 4];
+
+    let mut best: Option<(f64, TileRef)> = None;
+    for &t in bt.iter().step_by(step) {
+        if sim.structures.iter().any(|s| s.alive && sim.map.dist_sq(s.tile, t) < min_d2) {
+            continue;
+        }
+        // Skip if already covered by our own DefensePost
+        if sim.structures.iter().any(|s| {
+            s.alive && s.owner == pid && s.unit_type == UnitType::DefensePost && sim.map.dist_sq(s.tile, t) < dp_r2
+        }) {
+            continue;
+        }
+        let n = sim.map.neighbors4(t, &mut nbuf);
+        let mut threat = 0.0f64;
+        for &nb in &nbuf[..n] {
+            let ow = sim.owner(nb);
+            if ow != 0 && ow != pid && !sim.is_allied(pid, ow) {
+                let inc = incoming.get(&ow).copied().unwrap_or(0.0);
+                threat = threat.max(sim.players[ow as usize].troops + inc * 4.0);
+            }
+        }
+        if threat > 0.0 {
+            // Bonus for mountain/highland terrain (multiplies 5x with 120 mag!)
+            let terrain_bonus = match sim.map.terrain_type(t) {
+                TerrainType::Mountain => 1.5,
+                TerrainType::Highland => 1.2,
+                _ => 1.0,
+            };
+            let score = threat * terrain_bonus;
+            if best.map_or(true, |(bs, _)| score > bs) {
+                best = Some((score, t));
+            }
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Optimal SAM Launcher tile: greedy set-cover maximizing currently UNPROTECTED high-value structures!
+pub fn find_best_sam_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> {
+    let candidates = sim.sample_owned_tiles(pid, 40);
+    if candidates.is_empty() {
+        return None;
+    }
+    let min_d2 = (sim.map.scaled_radius(15.0).powi(2)) as i64;
+    let sam_r = sim.map.scaled_radius(rules::sam_range_full(sim.config.ruleset, 1));
+    let sam_r2 = (sam_r * sam_r) as i64;
+
+    let existing_sams: Vec<(TileRef, i64)> = sim
+        .structures
+        .iter()
+        .filter(|s| s.alive && s.owner == pid && s.unit_type == UnitType::SAMLauncher)
+        .map(|s| {
+            let r = sim.map.scaled_radius(rules::sam_range_full(sim.config.ruleset, s.level));
+            (s.tile, (r * r) as i64)
+        })
+        .collect();
+
+    let valued: Vec<(TileRef, f64)> = sim
+        .structures
+        .iter()
+        .filter(|s| s.alive && s.owner == pid && s.unit_type != UnitType::SAMLauncher)
+        .map(|s| {
+            let base = match s.unit_type {
+                UnitType::City => 4.0 * (s.level as f64),
+                UnitType::MissileSilo => 5.0 * (s.level as f64),
+                UnitType::Port | UnitType::Factory => 2.5 * (s.level as f64),
+                _ => 1.0,
+            };
+            let covered = existing_sams.iter().any(|&(st, r2)| sim.map.dist_sq(st, s.tile) <= r2);
+            (s.tile, if covered { base * 0.25 } else { base })
+        })
+        .collect();
+
+    let mut best: Option<(f64, TileRef)> = None;
+    for &t in &candidates {
+        if sim.structures.iter().any(|s| s.alive && sim.map.dist_sq(s.tile, t) < min_d2) {
+            continue;
+        }
+        let mut cov_score = 0.0;
+        for &(vt, val) in &valued {
+            if sim.map.dist_sq(t, vt) <= sam_r2 {
+                cov_score += val;
+            }
+        }
+        if best.map_or(true, |(bs, _)| cov_score > bs) {
+            best = Some((cov_score, t));
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+/// Optimal nuke target tile: scores enemy structure clusters (Cities, Silos, Defense Posts)
+/// while penalizing tiles guarded by enemy SAM Launchers!
+pub fn find_best_nuke_target(
+    sim: &GameSim,
+    pid: PlayerId,
+    forced_target: Option<PlayerId>,
+    avoid_sams: bool,
+) -> Option<TileRef> {
+    let cluster_r2 = (sim.map.scaled_radius(30.0).powi(2)) as i64;
+    let sams: Vec<(PlayerId, TileRef, i64)> = sim
+        .structures
+        .iter()
+        .filter(|s| s.is_ready() && s.unit_type == UnitType::SAMLauncher && s.owner != pid)
+        .map(|s| {
+            let r = sim.map.scaled_radius(rules::sam_range_full(sim.config.ruleset, s.level));
+            (s.owner, s.tile, (r * r) as i64)
+        })
+        .collect();
+
+    let mut best: Option<(f64, TileRef)> = None;
+    for s in &sim.structures {
+        if !s.alive || s.owner == pid || sim.is_allied(pid, s.owner) {
+            continue;
+        }
+        if let Some(ft) = forced_target {
+            if s.owner != ft {
+                continue;
+            }
+        }
+        let mut val = 0.0;
+        for other in &sim.structures {
+            if other.alive && other.owner == s.owner && sim.map.dist_sq(s.tile, other.tile) <= cluster_r2 {
+                val += match other.unit_type {
+                    UnitType::MissileSilo => 50.0,
+                    UnitType::City => 35.0 * (other.level as f64),
+                    UnitType::Port | UnitType::Factory => 20.0 * (other.level as f64),
+                    UnitType::DefensePost => 18.0,
+                    UnitType::SAMLauncher => 25.0,
+                    _ => 5.0,
+                };
+            }
+        }
+        // Also reward targeting stronger threats
+        val *= 1.0 + (sim.players[s.owner as usize].num_tiles_owned as f64) / (sim.non_fallout_land() as f64) * 3.0;
+
+        if avoid_sams {
+            let guarding_sams = sams
+                .iter()
+                .filter(|&&(so, stile, r2)| so == s.owner && sim.map.dist_sq(s.tile, stile) <= r2)
+                .count();
+            val -= (guarding_sams as f64) * 75.0;
+        }
+
+        if best.map_or(true, |(bs, _)| val > bs) {
+            best = Some((val, s.tile));
+        }
+    }
+
+    if let Some((score, tile)) = best {
+        if score > 0.0 || !avoid_sams {
+            return Some(tile);
+        }
+    }
+
+    // Fallback: target centroid tile of forced_target or strongest enemy
+    let fallback_enemy = forced_target.or_else(|| find_strongest_enemy(sim, pid))?;
+    let tiles = sim.sample_owned_tiles(fallback_enemy, 16);
+    tiles.into_iter().next()
+}

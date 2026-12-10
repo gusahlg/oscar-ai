@@ -1,0 +1,14 @@
+[package]
+name = "front-ai-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+front-sim = { path = "../front-sim" }
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+byteorder.workspace = true

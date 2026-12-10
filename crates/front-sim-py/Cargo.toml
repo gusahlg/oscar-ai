@@ -1,0 +1,21 @@
+[package]
+name = "front-sim-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "front_sim_py"
+crate-type = ["cdylib"]
+
+[dependencies]
+front-sim = { path = "../front-sim" }
+front-ai-core = { path = "../front-ai-core" }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+numpy = "0.23"
+rand.workspace = true
+rand_chacha.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

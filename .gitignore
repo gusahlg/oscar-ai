@@ -1,0 +1,29 @@
+# Build artifacts
+/target
+**/target
+*.so
+*.pyd
+*.egg-info
+__pycache__/
+.venv/
+.pytest_cache/
+
+# Cloned upstream reference repos
+/vendor/
+
+# Training runs, checkpoints, replays, logs
+/runs/
+/checkpoints/
+/replays/
+*.pt
+*.pth
+*.onnx
+*.ckpt
+
+# Node
+node_modules/
+dist/
+
+# Editor / OS
+.DS_Store
+*.swp
