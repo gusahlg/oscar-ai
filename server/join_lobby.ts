@@ -411,7 +411,7 @@ async function main() {
             myClientID = msg.myClientID ?? myClientID;
             const gsi = msg.gameStartInfo;
             wireCtx = createGameWireContext(gsi.players);
-            const defaultWinTenths = args.ruleset === "frontwars" ? 720 : 800;
+            const defaultWinTenths = opts.ruleset === "frontwars" ? 720 : 800;
             const winTenths = gsi.config.winThresholdTenths ?? defaultWinTenths;
             console.log(
               `[FrontAI] GAME_START id=${gsi.gameID} map=${gsi.config.gameMap} (${gsi.config.gameMapSize}) ` +

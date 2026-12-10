@@ -72,7 +72,7 @@ function simpleHash(str: string): number {
 
 function lobbyWorkerPath(code: string): string {
   const wIdx = simpleHash(code) % args.numWorkers;
-  return `/w${wIdx}/${code}`;
+  return `/w${wIdx}/game/${code}`;
 }
 
 function pickStrategyWeights(ruleset: "frontwars" | "openfront"): string {
@@ -201,7 +201,9 @@ ${fwFlag}
   window.__OSCAR_AI_WIDGET_LOADED__ = true;
 
   function detectCodeFromUrl() {
-    const m = window.location.pathname.match(/\\/w\\d+\\/([A-Za-z0-9_-]{4,32})/);
+    const gm = window.location.pathname.match(/\\/(?:w\\d+\\/)?game\\/([A-Za-z0-9_-]{4,32})/);
+    if (gm) return gm[1];
+    const m = window.location.pathname.match(/\\/w\\d+\\/(?!api|assets|maps|game)([A-Za-z0-9_-]{4,32})/);
     if (m) return m[1];
     const hash = window.location.hash || "";
     const hm = hash.match(/join=([A-Za-z0-9_-]{4,32})/);
@@ -312,12 +314,12 @@ ${fwFlag}
       const code = (codeInput.value || detectCodeFromUrl()).trim();
       let link = window.location.href;
       if (code) {
-        if (window.location.pathname.includes(code)) {
+        if (window.location.pathname.includes("/game/" + code)) {
           link = window.location.href;
         } else if (latestLobbyPath && latestLobbyPath.includes(code)) {
-          link = \`\${window.location.origin}\${latestLobbyPath}?lobby\`;
+          link = \`\${window.location.origin}\${latestLobbyPath}\`;
         } else {
-          link = \`\${window.location.origin}/w0/\${code}?lobby\`;
+          link = \`\${window.location.origin}/game/\${code}\`;
         }
       }
       try {
@@ -350,12 +352,13 @@ function resolveUpstream(urlPath: string, acceptHeader: string, isUpgrade: boole
     const workerIdx = parseInt(wm[1], 10);
     const subPath = wm[2] || "/";
     const port = args.baseWorkerPort + (workerIdx % args.numWorkers);
-    // Browser HTML page navigation to /w0/<gameID>?lobby must hit Master's SPA index.html!
+    // Browser HTML page navigation to /w0/game/<gameID> must hit Master's SPA index.html!
     const wantsHtml = !isUpgrade && acceptHeader.includes("text/html") && !subPath.startsWith("/api") && !subPath.startsWith("/assets") && !subPath.startsWith("/maps");
     if (wantsHtml) {
       return { port: args.masterPort, path: urlPath, isCreateGame: false };
     }
-    return { port, path: `${subPath}${qs}`, isCreateGame: false };
+    const isCreate = subPath === "/api/create_game" || subPath === "/api/adminbot/create_game";
+    return { port, path: `${subPath}${qs}`, isCreateGame: isCreate };
   }
 
   return { port: args.masterPort, path: urlPath, isCreateGame: false };
@@ -469,7 +472,7 @@ const server = http.createServer(async (req, res) => {
                 lastLobbyCode = j.gameID;
                 lastLobbyPath =
                   typeof j.workerIndex === "number"
-                    ? `/w${j.workerIndex}/${j.gameID}`
+                    ? `/w${j.workerIndex}/game/${j.gameID}`
                     : lobbyWorkerPath(j.gameID);
                 console.log(`[gateway] Detected new private lobby: ${lastLobbyCode} (${lastLobbyPath})`);
               }

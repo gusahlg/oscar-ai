@@ -142,14 +142,14 @@ async function main() {
     lastLobbyCode: string;
     lastLobbyPath: string;
   };
-  if (st1.lastLobbyCode !== code || st1.lastLobbyPath !== `/w${wIdx}/${code}`) {
-    throw new Error(`Expected auto-detected ${code} (/w${wIdx}/${code}), got ${JSON.stringify(st1)}`);
+  if (st1.lastLobbyCode !== code || st1.lastLobbyPath !== `/w${wIdx}/game/${code}`) {
+    throw new Error(`Expected auto-detected ${code} (/w${wIdx}/game/${code}), got ${JSON.stringify(st1)}`);
   }
   console.log(`   Gateway auto-detected lobby: ${st1.lastLobbyCode} (${st1.lastLobbyPath})`);
 
   // Verify friend link navigation returns HTML with widget!
   const friendHtml = await (
-    await fetch(`${GW_URL}${st1.lastLobbyPath}?lobby`, { headers: { Accept: "text/html" } })
+    await fetch(`${GW_URL}${st1.lastLobbyPath}`, { headers: { Accept: "text/html" } })
   ).text();
   if (!friendHtml.includes("oscar-ai-widget")) {
     throw new Error("Friend deep-link did not serve SPA HTML + widget!");
