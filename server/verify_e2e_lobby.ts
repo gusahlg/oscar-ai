@@ -12,7 +12,7 @@
  *    - FrontAI sent real combat/expansion intents that conquered territory on the canonical engine
  *    - Zero server errors, zero disconnects, zero desyncs!
  */
-import { spawn } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,7 @@ import {
   decodeServerMessage,
   encodeClientMessage,
 } from "../vendor/OpenFrontIO/packages/shared/src/ZbinWire.ts";
+import { killProcessTree, spawnTsx } from "./platform.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -67,7 +68,7 @@ async function main() {
     hostWs.send(encodeClientMessage(msg, hostCtx));
   };
 
-  let aiProc: ReturnType<typeof spawn> | null = null;
+  let aiProc: ChildProcess | null = null;
   const aiLogs: string[] = [];
 
   await new Promise<void>((resolve, reject) => {
@@ -77,7 +78,7 @@ async function main() {
 
     const finish = (err?: Error) => {
       clearTimeout(timeout);
-      if (aiProc) aiProc.kill();
+      killProcessTree(aiProc);
       hostWs.close();
       if (err) reject(err);
       else resolve();
@@ -114,10 +115,9 @@ async function main() {
         // Spawn AI client once host is seated!
         if (!aiProc) {
           console.log(`[Host] Host seated (${hostClientID}). Launching FrontAI with ONLY invite code '${inviteCode}'...`);
-          aiProc = spawn(
-            "npx",
+          aiProc = spawnTsx(
+            path.join(repoRoot, "vendor/OpenFrontIO"),
             [
-              "tsx",
               path.join(repoRoot, "server/join_lobby.ts"),
               "--code",
               inviteCode,
@@ -126,7 +126,7 @@ async function main() {
               "--max-ticks",
               "290",
             ],
-            { cwd: path.join(repoRoot, "vendor/OpenFrontIO"), stdio: ["ignore", "pipe", "pipe"] },
+            { stdio: ["ignore", "pipe", "pipe"] },
           );
           aiProc.stdout?.on("data", (d) => {
             const s = d.toString();

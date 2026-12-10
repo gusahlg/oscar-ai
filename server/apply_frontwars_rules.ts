@@ -14,7 +14,9 @@ const configPath = path.join(repoRoot, "vendor/OpenFrontIO/packages/engine-lib/s
 const engineConfigPath = path.join(repoRoot, "vendor/OpenFrontIO/packages/engine/src/configuration/EngineConfig.ts");
 
 function patchFile(filePath: string, replacements: Array<[string, string]>): boolean {
-  let content = fs.readFileSync(filePath, "utf8");
+  const raw = fs.readFileSync(filePath, "utf8");
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  let content = eol === "\r\n" ? raw.replace(/\r\n/g, "\n") : raw;
   if (content.includes("isFrontWarsRules")) {
     return false;
   }
@@ -24,7 +26,8 @@ function patchFile(filePath: string, replacements: Array<[string, string]>): boo
     }
     content = content.replace(target, replacement);
   }
-  fs.writeFileSync(filePath, content, "utf8");
+  const output = eol === "\r\n" ? content.replace(/\n/g, "\r\n") : content;
+  fs.writeFileSync(filePath, output, "utf8");
   return true;
 }
 

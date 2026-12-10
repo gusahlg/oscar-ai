@@ -11,7 +11,10 @@ if [[ $# -ge 1 ]]; then
   shift
 fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-RUST_BIN="$ROOT/target/release/front-live-client"
+case "$(uname -s 2>/dev/null || echo "")" in
+  MINGW*|MSYS*|CYGWIN*) RUST_BIN="$ROOT/target/release/front-live-client.exe" ;;
+  *) RUST_BIN="$ROOT/target/release/front-live-client" ;;
+esac
 if [[ ! -x "$RUST_BIN" ]]; then
   echo "Building front-live-client release binary..."
   (cd "$ROOT" && cargo build --release -p front-live-client)

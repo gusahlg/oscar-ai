@@ -6,6 +6,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { rustBinaryPath } from "../server/platform.ts";
 
 import { EngineConfig } from "../vendor/OpenFrontIO/packages/engine/src/configuration/EngineConfig.ts";
 import { Difficulty, GameMode, GameType, PlayerType, TerrainType, UnitType } from "../vendor/OpenFrontIO/packages/engine-api/src/game/GameTypes.ts";
@@ -14,7 +15,7 @@ import { genTerrainFromBin } from "../vendor/OpenFrontIO/packages/engine-lib/src
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
 const mapDir = path.join(repoRoot, "vendor/OpenFrontIO/resources/maps/pangaea");
-const rustBin = path.join(repoRoot, "target/release/front_sim_parity");
+const rustBin = rustBinaryPath(repoRoot, "front_sim_parity");
 
 function assertClose(label: string, actual: number, expected: number, relTol = 1e-4, absTol = 1e-4) {
   const diff = Math.abs(actual - expected);

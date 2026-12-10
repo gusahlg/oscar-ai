@@ -13,6 +13,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import WebSocket from "../vendor/OpenFrontIO/node_modules/ws/index.js";
+import { killProcessTree, resolveExecutablePath, rustBinaryPath } from "./platform.ts";
 
 import { GameMapSize, PlayerType, UnitType } from "../vendor/OpenFrontIO/packages/engine-api/src/game/GameTypes.ts";
 import { MapFiles } from "../vendor/OpenFrontIO/packages/engine-api/src/game/MapFiles.ts";
@@ -50,7 +51,7 @@ function parseArgs() {
         ? path.join(repoRoot, "weights/strategy_net_openfront.fwai")
         : path.join(repoRoot, "weights/strategy_net.fwai"),
     ),
-    rustBin: get("--rust-bin", path.join(repoRoot, "target/release/front-live-client")),
+    rustBin: resolveExecutablePath(get("--rust-bin", rustBinaryPath(repoRoot, "front-live-client"))),
     decisionTicks: parseInt(get("--decision-ticks", "6"), 10),
     maxTicks: parseInt(get("--max-ticks", "0"), 10),
   };
@@ -97,9 +98,11 @@ function loadMapFiles(gameMapName: string, mapSize: GameMapSize): { mapDir: stri
 class RustBrainClient {
   private proc: ChildProcessWithoutNullStreams;
   private rl: readline.Interface;
-  private pending: Array<(line: string) => void> = [];
+  private pending: Array<{ resolve: (line: string) => void; reject: (err: Error) => void }> = [];
+  private closed = false;
 
   constructor(rustBin: string, startWeights: string, strategyWeights: string, ruleset: string) {
+    const resolvedBin = resolveExecutablePath(rustBin);
     const cmdArgs = ["ipc-brain", "--ruleset", ruleset];
     if (fs.existsSync(startWeights)) {
       cmdArgs.push("--start-weights", startWeights);
@@ -107,30 +110,52 @@ class RustBrainClient {
     if (fs.existsSync(strategyWeights)) {
       cmdArgs.push("--strategy-weights", strategyWeights);
     }
-    this.proc = spawn(rustBin, cmdArgs, { stdio: ["pipe", "pipe", "inherit"] });
+    this.proc = spawn(resolvedBin, cmdArgs, {
+      stdio: ["pipe", "pipe", "inherit"],
+      windowsHide: true,
+    });
     this.rl = readline.createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => {
-      const resolve = this.pending.shift();
-      if (resolve) resolve(line);
+      const waiter = this.pending.shift();
+      if (waiter) waiter.resolve(line);
+    });
+    const failPending = (err: Error) => {
+      while (this.pending.length > 0) {
+        const waiter = this.pending.shift();
+        waiter?.reject(err);
+      }
+    };
+    this.proc.on("error", (err) => {
+      failPending(new Error(`Failed to launch Rust brain '${resolvedBin}': ${err.message}`));
+    });
+    this.proc.on("exit", (code, signal) => {
+      if (!this.closed) {
+        failPending(new Error(`Rust brain exited unexpectedly (code=${code ?? "null"}, signal=${signal ?? "null"})`));
+      }
     });
   }
 
   async send(msg: unknown): Promise<any> {
     return new Promise((resolve, reject) => {
-      this.pending.push((line) => {
-        try {
-          resolve(JSON.parse(line));
-        } catch (err) {
-          reject(err);
-        }
+      this.pending.push({
+        resolve: (line) => {
+          try {
+            resolve(JSON.parse(line));
+          } catch (err) {
+            reject(err);
+          }
+        },
+        reject,
       });
       this.proc.stdin.write(JSON.stringify(msg) + "\n");
     });
   }
 
   close() {
+    if (this.closed) return;
+    this.closed = true;
     this.rl.close();
-    this.proc.kill();
+    killProcessTree(this.proc);
   }
 }
 
@@ -225,6 +250,19 @@ async function main() {
 
   console.log(`[FrontAI] Connecting to private lobby '${opts.code}' at ${wsUrl} as '${opts.name}'...`);
   const brain = new RustBrainClient(opts.rustBin, opts.startWeights, opts.strategyWeights, opts.ruleset);
+
+  const cleanup = () => {
+    brain.close();
+  };
+  process.on("exit", cleanup);
+  process.on("SIGINT", () => {
+    cleanup();
+    process.exit(0);
+  });
+  process.on("SIGTERM", () => {
+    cleanup();
+    process.exit(0);
+  });
 
   const ws = new WebSocket(wsUrl);
   ws.binaryType = "arraybuffer";

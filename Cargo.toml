@@ -6,6 +6,11 @@ members = [
     "crates/front-sim-py",
     "crates/front-live-client",
 ]
+default-members = [
+    "crates/front-sim",
+    "crates/front-ai-core",
+    "crates/front-live-client",
+]
 
 [workspace.package]
 version = "0.1.0"

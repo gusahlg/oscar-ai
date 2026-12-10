@@ -10,7 +10,7 @@
  *     clicks "+ Add Oscar-AI" via `POST /oscar-ai/join`, starts the game, and verifies Oscar-AI
  *     joins, spawns with StartLocationNet, and executes real turns with ZERO errors!
  */
-import { spawn, ChildProcess } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -22,6 +22,7 @@ import {
   decodeServerMessage,
   encodeClientMessage,
 } from "../vendor/OpenFrontIO/packages/shared/src/ZbinWire.ts";
+import { killProcessTree, spawnTsx } from "./platform.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -47,13 +48,7 @@ async function main() {
   const procs: ChildProcess[] = [];
   const cleanup = () => {
     for (const p of procs) {
-      try {
-        if (p.pid) process.kill(-p.pid, "SIGTERM");
-      } catch {
-        try {
-          p.kill("SIGTERM");
-        } catch {}
-      }
+      killProcessTree(p);
     }
   };
   process.on("exit", cleanup);
@@ -62,8 +57,7 @@ async function main() {
   const GW_URL = `http://127.0.0.1:${GW_PORT}`;
 
   console.log("1) Starting OpenFrontIO cluster in FRONTWARS_RULES=1 mode...");
-  const srv = spawn("npx", ["tsx", "src/server/Server.ts"], {
-    cwd: ofDir,
+  const srv = spawnTsx(ofDir, ["src/server/Server.ts"], {
     detached: true,
     env: {
       ...process.env,
@@ -84,10 +78,9 @@ async function main() {
   console.log("   Master & Workers healthy.");
 
   console.log(`2) Starting single-port gateway on :${GW_PORT}...`);
-  const gw = spawn(
-    "npx",
+  const gw = spawnTsx(
+    ofDir,
     [
-      "tsx",
       path.join(repoRoot, "server/gateway.ts"),
       "--port",
       String(GW_PORT),
@@ -95,7 +88,6 @@ async function main() {
       "frontwars",
     ],
     {
-      cwd: ofDir,
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     },

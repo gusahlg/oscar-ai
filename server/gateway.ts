@@ -6,12 +6,13 @@
  * through ONE single port (default 8080), so Cloudflare Quick Tunnel or Tailscale Funnel
  * can share ONE clickable HTTPS URL with zero domain setup and zero installs for friends!
  */
-import { spawn, ChildProcess } from "node:child_process";
+import { ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { killProcessTree, rustBinaryPath, spawnTsx } from "./platform.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -99,7 +100,7 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
         ? "OscarAI"
         : `OscarAI_${runningForCode + 1}`;
 
-  const rustBin = path.join(repoRoot, "target/release/front-live-client");
+  const rustBin = rustBinaryPath(repoRoot, "front-live-client");
   const startWeights = path.join(repoRoot, "weights/start_net.fwai");
   const strategyWeights = pickStrategyWeights(args.ruleset);
   const joinScript = path.join(repoRoot, "server/join_lobby.ts");
@@ -109,10 +110,9 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
     FRONTWARS_RULES: args.ruleset === "frontwars" ? "1" : "0",
   };
 
-  const proc = spawn(
-    "npx",
+  const proc = spawnTsx(
+    path.join(repoRoot, "vendor/OpenFrontIO"),
     [
-      "tsx",
       joinScript,
       "--code",
       cleanCode,
@@ -134,7 +134,6 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
       rustBin,
     ],
     {
-      cwd: path.join(repoRoot, "vendor/OpenFrontIO"),
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -168,6 +167,11 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
   };
   proc.stdout?.on("data", onData);
   proc.stderr?.on("data", onData);
+  proc.on("error", (err) => {
+    entry.status = "exited";
+    entry.lastLine = `Spawn error: ${err.message}`;
+    process.stderr.write(`[AI:${name}] Spawn error: ${err.message}\n`);
+  });
   proc.on("exit", (exitCode) => {
     entry.status = "exited";
     entry.lastLine = `Exited (code ${exitCode ?? "signal"})`;
@@ -181,7 +185,7 @@ function stopAllAis(id?: number): number {
   for (const [aid, entry] of activeAis.entries()) {
     if (id !== undefined && aid !== id) continue;
     if (entry.status !== "exited") {
-      entry.proc.kill("SIGTERM");
+      killProcessTree(entry.proc);
       entry.status = "exited";
       stopped++;
     }

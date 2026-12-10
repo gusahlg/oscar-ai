@@ -82,13 +82,20 @@ cargo build --release -p front-live-client
 
 ### 2. One-Command Zero-Domain Hosting + In-Browser AI (Recommended!)
 
+**Linux / macOS:**
 ```bash
 ./server/play.sh
 ```
 
-No domain, no router port-forwarding, no Cloudflare account, and zero installs for your friends! In ~10 seconds, `./server/play.sh`:
+**Windows (PowerShell or Command Prompt):**
+```powershell
+.\server\play.cmd
+```
+> On Windows, `.\server\play.cmd` (or `.\server\play.ps1`) automatically builds the pure-Rust AI binary, downloads a local portable Node.js runtime into `vendor\node` if official Windows Node.js is not already on `PATH`, bootstraps `vendor\OpenFrontIO`, and boots the server + gateway cleanly (also supports `--local`, `--tailscale`, `--openfront`, and `--port=8080`). Install `cloudflared` (`winget install Cloudflare.cloudflared`) for instant public friend links, or play locally at `http://localhost:8080`.
+
+No domain, no router port-forwarding, no Cloudflare account, and zero installs for your friends! In ~10 seconds, the launcher:
 1. Patches `vendor/OpenFrontIO` with an opt-in **FrontWars.io ruleset** (`72%` win threshold, separate Port/Factory cost pools, flat `35M` MIRV, fixed `70`-tile SAMs, `75`-tick SAM/Silo cooldown, `20`-tick Port build, `80`-tile trains) applied lockstep-safely to both server workers and every browser Web Worker.
-2. Starts the single-port HTTP+WebSocket gateway (`server/gateway.ts`, port `8080`) and opens an instant public HTTPS link (`https://<random>.trycloudflare.com`) via Cloudflare Quick Tunnel (also supports `./server/play.sh --tailscale`, `./server/play.sh --local`, and `./server/play.sh --openfront`).
+2. Starts the single-port HTTP+WebSocket gateway (`server/gateway.ts`, port `8080`) and opens an instant public HTTPS link (`https://<random>.trycloudflare.com`) via Cloudflare Quick Tunnel (also supports `--tailscale`, `--local`, and `--openfront`).
 3. Adds a collapsible **🤖 Oscar-AI** corner pill directly in the browser:
    - Open the printed link → click **Create Lobby** (the lobby code is **auto-detected** automatically!).
    - Click **🤖 Oscar-AI → `+ Add Oscar-AI`** (or `+3 AIs`) to drop Oscar-AI straight into your lobby with 1 click.
@@ -96,13 +103,19 @@ No domain, no router port-forwarding, no Cloudflare account, and zero installs f
 
 ### 3. Manual CLI Invite (Optional)
 
-If you prefer running `./server/start_server.sh` manually or inviting AIs from a separate terminal:
+If you prefer running the server manually (`./server/start_server.sh` on Linux/macOS, or `.\server\start_server.cmd` on Windows) and inviting AIs from a separate terminal:
 
 ```bash
+# Linux / macOS
 ./server/join_ai.sh <INVITE_CODE> OscarAI
 ```
 
-Need multiple AIs in the same lobby? Run `./server/join_ai.sh <INVITE_CODE> OscarAI-2` in another terminal, or pass `--host <IP>` / `--ruleset openfront` as needed.
+```powershell
+# Windows (PowerShell or Command Prompt)
+.\server\join_ai.cmd <INVITE_CODE> OscarAI
+```
+
+Need multiple AIs in the same lobby? Run the join command with a second name (`OscarAI-2`) in another terminal, or pass `--host <IP>` / `--ruleset openfront` as needed.
 
 ---
 

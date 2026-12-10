@@ -70,15 +70,15 @@ if [[ ! -d "$OF_DIR/node_modules" ]]; then
   if [[ ! -d "$OF_DIR/.git" ]]; then
     git clone --depth 1 https://github.com/openfrontio/OpenFrontIO.git "$OF_DIR"
   fi
-  (cd "$OF_DIR" && npm ci)
+  (cd "$OF_DIR" && npm ci --ignore-scripts --engine-strict=false)
 fi
 
 PATCH_OUT="$(cd "$OF_DIR" && npx tsx "$ROOT/server/apply_frontwars_rules.ts")"
 echo "$PATCH_OUT"
-CFG_TS="$OF_DIR/packages/engine/src/configuration/Config.ts"
+CFG_TS="$OF_DIR/packages/engine-lib/src/configuration/Config.ts"
 ENG_TS="$OF_DIR/packages/engine/src/configuration/EngineConfig.ts"
 if [[ ! -f "$OF_DIR/static/index.html" ]] \
-   || echo "$PATCH_OUT" | grep -q "Patched " \
+   || echo "$PATCH_OUT" | grep -qE "Patched |Applied " \
    || [[ "$CFG_TS" -nt "$OF_DIR/static/index.html" ]] \
    || [[ "$ENG_TS" -nt "$OF_DIR/static/index.html" ]]; then
   echo "[2/4] Building single-origin browser client bundle (~15s)..."

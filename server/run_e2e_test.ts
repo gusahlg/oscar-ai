@@ -6,9 +6,9 @@
  *    launches `join_lobby.ts --code <INVITE_CODE>`, verifies join, spawn, and live combat intents!)
  * 4. Cleanly shuts down the server process group.
  */
-import { spawn } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { killProcessTree, spawnTsx } from "./platform.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -32,11 +32,10 @@ async function waitForServer(url: string, timeoutMs = 25_000): Promise<void> {
 
 async function main() {
   console.log("[E2E Runner] Starting real OpenFrontIO/FrontWars local server...");
-  const srv = spawn(
-    "npx",
-    ["tsx", "src/server/Server.ts"],
+  const srv = spawnTsx(
+    ofRoot,
+    ["src/server/Server.ts"],
     {
-      cwd: ofRoot,
       env: {
         ...process.env,
         GAME_ENV: "dev",
@@ -58,11 +57,7 @@ async function main() {
   });
 
   const killServer = () => {
-    try {
-      if (srv.pid) process.kill(-srv.pid, "SIGTERM");
-    } catch {
-      // already exited
-    }
+    killProcessTree(srv);
   };
 
   try {
@@ -70,10 +65,10 @@ async function main() {
     console.log("[E2E Runner] Server ready on :3000/:3001/:3002!");
 
     const exitCode = await new Promise<number>((resolve) => {
-      const testProc = spawn(
-        "npx",
-        ["tsx", path.join(repoRoot, "server/verify_e2e_lobby.ts")],
-        { cwd: ofRoot, stdio: "inherit" },
+      const testProc = spawnTsx(
+        ofRoot,
+        [path.join(repoRoot, "server/verify_e2e_lobby.ts")],
+        { stdio: "inherit" },
       );
       testProc.on("close", (code) => resolve(code ?? 1));
     });

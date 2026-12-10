@@ -52,9 +52,10 @@ mod tests {
 
     #[test]
     fn test_load_real_openfront_map_if_present() {
-        let p = Path::new("/home/gusahlg/repos/front-ai/vendor/OpenFrontIO/resources/maps/pangaea");
+        let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/OpenFrontIO/resources/maps/pangaea");
         if p.exists() {
-            let map = GameMap::load_from_dir(p, "map16x", None).expect("load pangaea map16x");
+            let map = GameMap::load_from_dir(&p, "map16x", None).expect("load pangaea map16x");
             assert!(map.width > 0 && map.height > 0 && map.num_land_tiles > 1000);
             assert!(map.linear_scale > 0.0 && map.linear_scale <= 1.0);
         }
