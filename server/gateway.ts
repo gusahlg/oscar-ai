@@ -48,9 +48,10 @@ interface ActiveAi {
   code: string;
   name: string;
   ruleset: string;
-  status: "joining" | "running" | "exited";
+  status: "joining" | "lobby" | "running" | "exited";
   startedAt: number;
   lastLine: string;
+  telemetry: string;
   proc: ChildProcess;
 }
 
@@ -147,6 +148,7 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
     status: "joining",
     startedAt: Date.now(),
     lastLine: "Connecting...",
+    telemetry: "Connecting...",
     proc,
   };
   activeAis.set(id, entry);
@@ -159,8 +161,22 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
       .filter(Boolean);
     for (const line of lines) {
       entry.lastLine = line.slice(0, 140);
-      if (line.includes("Prestart") || line.includes("Joined") || line.includes("Spawned") || line.includes("Start received")) {
+      if (line.includes("LOBBY_JOINED")) {
+        if (entry.status === "joining") {
+          entry.status = "lobby";
+          entry.telemetry = "Ready in lobby";
+        }
+      } else if (line.includes("PRESTART") || line.includes("GAME_START") || line.includes("Sent SPAWN")) {
         entry.status = "running";
+        entry.telemetry = "Playing";
+      } else if (line.includes("GAME_OVER")) {
+        entry.telemetry = "Match finished";
+      } else {
+        const m = line.match(/land=([0-9.]+)%.*avgMs=([0-9.]+)/);
+        if (m) {
+          entry.status = "running";
+          entry.telemetry = `Playing (${m[1]}% land • ${m[2]}ms)`;
+        }
       }
       process.stdout.write(`[AI:${name}] ${line}\n`);
     }
@@ -282,7 +298,7 @@ ${fwFlag}
         if (live.length === 0) {
           statusEl.textContent = detected ? \`Ready to join lobby \${detected}\` : "Click 'Create Lobby' in the game first.";
         } else {
-          statusEl.innerHTML = live.map(a => \`<div>• <b>\${a.name}</b> [\${a.code}] — \${a.status}</div>\`).join("");
+          statusEl.innerHTML = live.map(a => \`<div>• <b>\${a.name}</b> [\${a.code}] — \${a.telemetry || a.status}</div>\`).join("");
         }
       } catch (e) {}
     }
@@ -434,6 +450,12 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, stopped }));
     }
+    return;
+  }
+
+  if (pathname === "/cosmetics.json" && req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "public, max-age=300" });
+    res.end("{}");
     return;
   }
 
