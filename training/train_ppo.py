@@ -507,7 +507,9 @@ def main() -> None:
 
     if is_v7:
         critic_params = [
-            p for k, p in base_model.named_parameters() if k.startswith("v7_v_") or k.startswith("v7_value_head.")
+            p
+            for k, p in base_model.named_parameters()
+            if k.startswith("v7_v_") or k.startswith("v7_value_head.") or k.startswith("v7_aux_head.")
         ]
     elif args.arch == "v6":
         critic_params = (
@@ -869,12 +871,23 @@ def main() -> None:
                 for start in range(0, B, args.minibatch_size):
                     idx = perm[start : start + args.minibatch_size]
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
-                        if is_v7 and args.aux_coef > 0.0 and not in_warmup:
+                        if is_v7 and args.aux_coef > 0.0:
                             ah, ee, ml, el, sl, v_new = base_model.encode_backbone(
-                                f_g[idx], f_e[idx], f_ev[idx], f_m[idx], detach_critic_enc=False, compute_value=True
+                                f_g[idx],
+                                f_e[idx],
+                                f_ev[idx],
+                                f_m[idx],
+                                detach_critic_enc=in_warmup,
+                                compute_value=True,
                             )
-                            rl = base_model.ratio_logits_for(ah, ee, f_ev[idx], f_am[idx], f_g[idx])
-                            aux_pred = base_model.aux_logits(ah)
+                            rl = (
+                                None
+                                if in_warmup
+                                else base_model.ratio_logits_for(ah, ee, f_ev[idx], f_am[idx], f_g[idx])
+                            )
+                            # Warm up v7_aux_head on detached actor_h during critic_warmup so ZERO random-head
+                            # gradient shock ever hits the freshly distilled Transformer/Actor at Upd 6!
+                            aux_pred = base_model.aux_logits(ah.detach() if in_warmup else ah)
                         else:
                             ml, rl, el, sl, v_new = model(
                                 f_g[idx], f_e[idx], f_ev[idx], f_m[idx],
@@ -882,11 +895,21 @@ def main() -> None:
                                 detach_critic_enc=in_warmup,
                             )
                             aux_pred = None
-                    ml, rl, el, sl, v_new = ml.float(), rl.float(), el.float(), sl.float(), v_new.float()
+                    v_new = v_new.float()
                     v_loss = 0.5 * ((v_new - f_ret[idx]) ** 2).mean()
 
+                    if aux_pred is not None and f_aux_v[idx].any():
+                        ap = aux_pred.float()
+                        av = f_aux_v[idx]
+                        loss_surv = F.binary_cross_entropy_with_logits(ap[av, 0], f_aux_surv[idx][av])
+                        loss_ld = F.smooth_l1_loss(ap[av, 1], f_aux_ld[idx][av])
+                        aux_loss = loss_surv + 0.5 * loss_ld
+                    else:
+                        aux_loss = torch.zeros((), device=device)
+
                     if in_warmup:
-                        (v_loss / grad_accum).backward()
+                        warm_loss = v_loss + (aux_loss if aux_pred is not None else 0.0)
+                        (warm_loss / grad_accum).backward()
                         accum_step += 1
                         if accum_step >= grad_accum or start + args.minibatch_size >= B:
                             torch.nn.utils.clip_grad_norm_(critic_params, 1.0)
@@ -894,8 +917,11 @@ def main() -> None:
                             critic_opt.zero_grad(set_to_none=True)
                             accum_step = 0
                         v_loss_acc += v_loss.detach()
+                        aux_loss_acc += aux_loss.detach()
                         mb_cnt += 1
                         continue
+
+                    ml, rl, el, sl = ml.float(), rl.float(), el.float(), sl.float()
 
                     dm = masked_categorical(ml, f_mm[idx])
                     dr = masked_categorical(rl, f_rm[idx])
@@ -947,15 +973,6 @@ def main() -> None:
                         ).mean()
                     else:
                         fixed_kl = torch.zeros((), device=device)
-
-                    if aux_pred is not None and f_aux_v[idx].any():
-                        ap = aux_pred.float()
-                        av = f_aux_v[idx]
-                        loss_surv = F.binary_cross_entropy_with_logits(ap[av, 0], f_aux_surv[idx][av])
-                        loss_ld = F.smooth_l1_loss(ap[av, 1], f_aux_ld[idx][av])
-                        aux_loss = loss_surv + 0.5 * loss_ld
-                    else:
-                        aux_loss = torch.zeros((), device=device)
 
                     mb_adv = f_adv[idx]
                     pg1 = -mb_adv * ratio
@@ -1024,7 +1041,7 @@ def main() -> None:
             if (update % args.eval_every == 0 or update == args.updates) and not in_warmup:
                 t_ev = time.time()
                 eg = args.eval_games
-                eg_c = max(24, eg)
+                eg_c = eg
                 dt_eval = args.decision_ticks if args.decision_ticks > 0 else 4
 
                 eval_crowded = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 4, 1.0, 1, 18, args.max_ticks, dt_eval, 13333)
