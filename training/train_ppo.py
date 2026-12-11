@@ -158,8 +158,9 @@ def sample_masked_minp_batch(
     keep = mask.clone()
     if min_p > 0.0:
         base_p = torch.softmax(masked, dim=-1)
+        max_p = base_p.max(dim=-1, keepdim=True).values
         best_oh = F.one_hot(best_i, num_classes=logits.shape[-1]).bool()
-        keep = mask & ((base_p >= min_p) | best_oh)
+        keep = mask & ((base_p >= min_p * max_p) | best_oh)
     inv_t = 1.0 / max(temp, 0.05)
     scaled = (logits.float() * inv_t).masked_fill(~keep, -1e9)
     probs = torch.softmax(scaled, dim=-1)
@@ -194,7 +195,7 @@ def eval_suite_gpu(
     rat_t = 0.0
     eco_t = 0.85 if alphastar else 0.0
     spc_t = 0.85 if alphastar else 0.0
-    min_p = 0.025 if alphastar else 0.0
+    min_p = 0.015 if alphastar else 0.0
 
     obs_d, n_act = eval_env.start_suite(
         num_games=num_games,
@@ -466,23 +467,26 @@ def behavioral_cloning_warmstart(
     bc_stats = env.pop_episode_stats()
     print(
         f"  Collected {n:,} teacher decision steps in {time.time() - t0:.1f}s "
-        f"| teacher_eps={bc_stats['episodes']} Fac={bc_stats.get('factories_built',0)} "
-        f"SAM={bc_stats['sams_built']} Silo={bc_stats['silos_built']} "
-        f"Hyd={bc_stats['hydro_fired']} Res={bc_stats['reserves_started']}/{bc_stats['reserves_completed']}"
+        f"| teacher_eps={bc_stats['episodes']} wins={bc_stats['wins']} conq={bc_stats['conquest_wins']} "
+        f"Fac={bc_stats.get('factories_built',0)} SAM={bc_stats['sams_built']} Silo={bc_stats['silos_built']} "
+        f"Atm={bc_stats.get('atoms_fired',0)} Hyd={bc_stats['hydro_fired']} MIRV={bc_stats.get('mirv_fired',0)} "
+        f"Res={bc_stats['reserves_started']}/{bc_stats['reserves_completed']}",
+        flush=True,
     )
 
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=(device.type == "cuda"))
-    batch_sz = 1024
+    batch_sz = 512
     model.train()
     for ep in range(1, bc_epochs + 1):
         perm = torch.randperm(n, device=device)
         loss_sum = torch.zeros((), device=device)
         acc_m_sum = torch.zeros((), device=device)
+        acc_r_sum = torch.zeros((), device=device)
         acc_e_sum = torch.zeros((), device=device)
+        acc_s_sum = torch.zeros((), device=device)
         cnt = 0
         for start in range(0, n, batch_sz):
             idx = perm[start : start + batch_sz]
-            # CRITICAL FIX: condition ratio head on teacher's ACTUAL military action `tgt_m[idx]`!
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 ml, rl, el, sl, _ = model(
                     merged["global"][idx].float(),
@@ -497,18 +501,24 @@ def behavioral_cloning_warmstart(
             el = el.masked_fill(~merged["econ_mask"][idx].bool(), -1e9)
             sl = sl.masked_fill(~merged["special_mask"][idx].bool(), -1e9)
 
-            loss_m = F.cross_entropy(ml, tgt_m[idx])
+            # Upweight non-trivial active decisions so attacks, boats, buildings, SAMs, Silos & H-Bombs aren't drowned by HOLD/NoOp!
+            wm = torch.where(tgt_m[idx] > 0, 2.2, 1.0)
+            loss_m = (F.cross_entropy(ml, tgt_m[idx], reduction="none") * wm).sum() / wm.sum()
             active_r = mil_uses_ratio(tgt_m[idx])
             if active_r.any():
                 cond_rm = compute_ratio_mask_batch(
                     tgt_m[idx][active_r], merged["troops"][idx][active_r].float(), merged["tn_needs_boat"][idx][active_r].bool()
                 )
-                loss_r = F.cross_entropy(rl[active_r].masked_fill(~cond_rm, -1e9), tgt_r[idx][active_r])
+                rl_m = rl[active_r].masked_fill(~cond_rm, -1e9)
+                loss_r = F.cross_entropy(rl_m, tgt_r[idx][active_r])
+                acc_r_sum += (rl_m.argmax(dim=-1) == tgt_r[idx][active_r]).float().mean()
             else:
                 loss_r = torch.tensor(0.0, device=device)
-            loss_e = F.cross_entropy(el, tgt_e[idx])
-            loss_s = F.cross_entropy(sl, tgt_s[idx])
-            loss = loss_m + 0.6 * loss_r + 1.0 * loss_e + 0.8 * loss_s
+            we = torch.where(tgt_e[idx] > 0, 2.5, 1.0)
+            loss_e = (F.cross_entropy(el, tgt_e[idx], reduction="none") * we).sum() / we.sum()
+            ws = torch.where(tgt_s[idx] > 0, 4.5, 1.0)
+            loss_s = (F.cross_entropy(sl, tgt_s[idx], reduction="none") * ws).sum() / ws.sum()
+            loss = loss_m + 0.9 * loss_r + 1.1 * loss_e + 1.0 * loss_s
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -518,11 +528,14 @@ def behavioral_cloning_warmstart(
             loss_sum += loss.detach()
             acc_m_sum += (ml.argmax(dim=-1) == tgt_m[idx]).float().mean()
             acc_e_sum += (el.argmax(dim=-1) == tgt_e[idx]).float().mean()
+            acc_s_sum += (sl.argmax(dim=-1) == tgt_s[idx]).float().mean()
             cnt += 1
-        if ep == 1 or ep % 3 == 0 or ep == bc_epochs:
+        if ep == 1 or ep % 2 == 0 or ep == bc_epochs:
             print(
                 f"  BC Epoch {ep:02d}/{bc_epochs} | loss={loss_sum.item()/max(cnt,1):.4f} "
-                f"| mil_acc={acc_m_sum.item()/max(cnt,1)*100:.1f}% | econ_acc={acc_e_sum.item()/max(cnt,1)*100:.1f}%"
+                f"| mil={acc_m_sum.item()/max(cnt,1)*100:.1f}% rat={acc_r_sum.item()/max(cnt,1)*100:.1f}% "
+                f"econ={acc_e_sum.item()/max(cnt,1)*100:.1f}% spc={acc_s_sum.item()/max(cnt,1)*100:.1f}%",
+                flush=True,
             )
 
 
@@ -619,6 +632,9 @@ def main() -> None:
     parser.add_argument("--bc-batches", type=int, default=10)
     parser.add_argument("--bc-steps-per-env", type=int, default=192)
     parser.add_argument("--bc-epochs", type=int, default=12)
+    parser.add_argument("--bc-lr", type=float, default=1.5e-4, help="LR for full-game BC when resuming")
+    parser.add_argument("--full-bc-on-resume", action="store_true", help="Run full-game teacher BC on top of resumed .fwai backbone (replaces passive mid/late habits!)")
+    parser.add_argument("--soften-heads", type=float, default=1.0, help="Scale final policy head weights/biases on .fwai resume before BC (e.g. 0.65) to un-collapse low-entropy heads")
     parser.add_argument("--hybrid-bc-batches", type=int, default=0, help="When resuming, run targeted Opening+Replay imitation before PPO")
     parser.add_argument("--hybrid-bc-epochs", type=int, default=6)
     parser.add_argument("--hybrid-bc-lr", type=float, default=1.2e-4)
@@ -834,7 +850,27 @@ def main() -> None:
                 f"reset_econ_reserve={args.warmstart_reset_econ})",
                 flush=True,
             )
-            if args.hybrid_bc_batches > 0:
+            if args.soften_heads < 0.999:
+                with torch.no_grad():
+                    head_keys = ("v7_ent_act_out.", "v7_mil_global_head.", "v7_special_noop_head.", "v7_econ_head.", "v7_ratio_out.")
+                    scaled = 0
+                    for k, p in base_model.named_parameters():
+                        if k.startswith(head_keys):
+                            p.mul_(args.soften_heads)
+                            scaled += 1
+                print(f"  Softened {scaled} policy output head tensors by {args.soften_heads:.2f}x", flush=True)
+            if args.full_bc_on_resume and args.bc_batches > 0:
+                behavioral_cloning_warmstart(
+                    base_model,
+                    envs[0],
+                    device,
+                    bc_batches=args.bc_batches,
+                    steps_per_env=args.bc_steps_per_env,
+                    bc_epochs=args.bc_epochs,
+                    lr=args.bc_lr,
+                    use_amp=use_amp,
+                )
+            elif args.hybrid_bc_batches > 0:
                 frozen_prev = copy.deepcopy(base_model).to(device).eval()
                 for p in frozen_prev.parameters():
                     p.requires_grad_(False)
@@ -1234,11 +1270,13 @@ def main() -> None:
                         + ds.log_prob(f_as[idx])
                     )
                     econ_active = (f_em[idx].sum(dim=-1) > 1).float()
+                    spc_active = (f_sm[idx].sum(dim=-1) > 1).float()
                     mil_ent = dm.entropy().mean()
                     rat_ent = (use_r * dr.entropy()).sum() / use_r.sum().clamp(min=1.0)
                     econ_ent = (de.entropy() * econ_active).mean()
                     econ_ent_active_log = (de.entropy() * econ_active).sum() / econ_active.sum().clamp(min=1.0)
-                    spc_ent = ds.entropy().mean()
+                    spc_ent = (ds.entropy() * spc_active).mean()
+                    spc_ent_active_log = (ds.entropy() * spc_active).sum() / spc_active.sum().clamp(min=1.0)
 
                     log_ratio = new_lp - f_old_lp[idx]
                     ratio = log_ratio.exp()
@@ -1306,7 +1344,7 @@ def main() -> None:
                     mil_ent_acc += mil_ent.detach()
                     rat_ent_acc += rat_ent.detach()
                     econ_ent_acc += econ_ent_active_log.detach()
-                    spc_ent_acc += spc_ent.detach()
+                    spc_ent_acc += spc_ent_active_log.detach()
                     approx_kl_acc += approx_kl_t
                     clip_acc += clip_frac_t
                     mb_cnt += 1
@@ -1351,66 +1389,63 @@ def main() -> None:
                     flush=True,
                 )
 
-            # --- 4. Persistent GPU-Batched 11-Suite Deployed AlphaStar Validation (+ Greedy Diagnostic!) ---
+            # --- 4. Fast Conquest-First 7-Suite Deployed AlphaStar Validation ---
             if (update % args.eval_every == 0 or update == args.updates) and not in_warmup:
                 t_ev = time.time()
                 eg = args.eval_games
-                eg_c = eg
                 dt_eval = args.decision_ticks if args.decision_ticks > 0 else 4
 
-                eval_crowded_h = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 4, 1.0, 1, 22, args.max_ticks, dt_eval, 13333, alphastar=True)
-                eval_crowded_i = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 4, 1.25, 1, 22, args.max_ticks, dt_eval, 16666, alphastar=True)
-                eval_crowded_hg = eval_suite_gpu(eval_env, base_model, device, use_amp, max(12, eg_c // 2), 4, 1.0, 1, 22, args.max_ticks, dt_eval, 13333, alphastar=False)
-                eval_friends = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 5, 1.0, 3, 20, args.max_ticks, dt_eval, 14444, alphastar=True)
-                eval_punisher = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 6, 1.0, 4, 16, args.max_ticks, dt_eval, 15555, alphastar=True)
+                eval_crowded_h = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 4, 1.0, 1, 22, args.max_ticks, dt_eval, 13333, alphastar=True)
+                eval_crowded_i = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 4, 1.25, 1, 22, args.max_ticks, dt_eval, 16666, alphastar=True)
+                eval_friends = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 5, 1.0, 3, 20, args.max_ticks, dt_eval, 14444, alphastar=True)
+                eval_punisher = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 6, 1.0, 4, 16, args.max_ticks, dt_eval, 15555, alphastar=True)
                 eval_2p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 2, args.num_bots, args.max_ticks, dt_eval, 5555, alphastar=True)
-                eval_4p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 4, args.num_bots, args.max_ticks, dt_eval, 7777, alphastar=True)
                 eval_6p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 6, args.num_bots, args.max_ticks, dt_eval, 9999, alphastar=True)
-                eval_4p_gh = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 1, 1.0, 4, args.num_bots, args.max_ticks, dt_eval, 6666, alphastar=True)
-                eval_6p_gh = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 1, 1.0, 6, args.num_bots, args.max_ticks, dt_eval, 8888, alphastar=True)
-                eval_6p_b15 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 3, 1.15, 6, args.num_bots, args.max_ticks, dt_eval, 11111, alphastar=True)
-                eval_6p_b20 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 3, 1.20, 6, args.num_bots, args.max_ticks, dt_eval, 12222, alphastar=True)
+                eval_6p_b15 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 3, 1.15, 6, args.num_bots, args.max_ticks, dt_eval, 11111, alphastar=True)
 
                 wr2 = eval_2p["win_rate"]
-                wr4 = eval_4p["win_rate"]
                 wr6 = eval_6p["win_rate"]
-                wr4g = eval_4p_gh["win_rate"]
-                wr6g = eval_6p_gh["win_rate"]
                 wrcrd = eval_crowded_h["win_rate"]
                 wrcrd_i = eval_crowded_i["win_rate"]
-                wrcrd_g = eval_crowded_hg["win_rate"]
                 wrfrd = eval_friends["win_rate"]
                 wrpun = eval_punisher["win_rate"]
-                conq_crd = eval_crowded_h["conquest_wins"] / max(eval_crowded_h["games"], 1)
-                conq_6p = eval_6p["conquest_wins"] / max(eval_6p["games"], 1)
                 wrb15 = eval_6p_b15["win_rate"]
-                wrb20 = eval_6p_b20["win_rate"]
 
-                core = [wr2, wr4, wr6, wr4g, wr6g, wrcrd, wrfrd, wrpun]
-                mean_core = float(np.mean(core))
-                min_core = float(min(core))
-                deficit_90 = float(sum(max(0.0, 0.90 - w) for w in core))
+                cq2 = eval_2p["conquest_wins"] / max(eval_2p["games"], 1)
+                cq6 = eval_6p["conquest_wins"] / max(eval_6p["games"], 1)
+                cq_crd = eval_crowded_h["conquest_wins"] / max(eval_crowded_h["games"], 1)
+                cq_crd_i = eval_crowded_i["conquest_wins"] / max(eval_crowded_i["games"], 1)
+                cq_frd = eval_friends["conquest_wins"] / max(eval_friends["games"], 1)
+                cq_pun = eval_punisher["conquest_wins"] / max(eval_punisher["games"], 1)
+                cq_b15 = eval_6p_b15["conquest_wins"] / max(eval_6p_b15["games"], 1)
+
+                core_cq = [cq_crd, cq_frd, cq_pun, cq6, cq2]
+                core_wr = [wrcrd, wrfrd, wrpun, wr6, wr2]
+                mean_cq = float(np.mean(core_cq))
+                mean_wr = float(np.mean(core_wr))
+                min_core = float(min(core_cq))
+                # CONQUEST-FIRST selection: 70% true conquest + 20% timeout-inclusive WR + Hard/Imp/Buff conquest bonuses!
                 sel_score = (
-                    mean_core
-                    - 0.40 * deficit_90
-                    + 0.25 * wrcrd
-                    + 0.30 * wrcrd_i
-                    + 0.14 * wrb15
-                    + 0.14 * wrb20
-                    + 0.16 * (0.5 * conq_crd + 0.5 * conq_6p)
+                    0.70 * mean_cq
+                    + 0.20 * mean_wr
+                    + 0.25 * cq_crd
+                    + 0.30 * cq_crd_i
+                    + 0.15 * cq_frd
+                    + 0.15 * cq_pun
+                    + 0.15 * cq_b15
+                    + 0.05 * wrcrd_i
                 )
-                last_val_min_core = min_core
+                last_val_min_core = float(min(core_wr))
 
                 print(
-                    f"  [GPU-VAL-ALPHASTAR {eval_rs.upper()} {time.time()-t_ev:.1f}s] "
-                    f"CrdH={wrcrd*100:5.1f}%(cq={conq_crd*100:3.0f}%,g={wrcrd_g*100:4.1f}%) CrdI={wrcrd_i*100:5.1f}%(pl={eval_crowded_i['avg_place']:.1f}) "
-                    f"Frd={wrfrd*100:5.1f}% Pun={wrpun*100:5.1f}%(t={eval_punisher['avg_agent_ticks']:.0f}) "
-                    f"| Exp(1v1={wr2*100:5.1f}% 4p={wr4*100:5.1f}% 6p={wr6*100:5.1f}% cq={conq_6p*100:3.0f}%) "
-                    f"| GH(4p={wr4g*100:5.1f}% 6p={wr6g*100:5.1f}%) "
-                    f"| Buf(+15%={wrb15*100:5.1f}% +20%={wrb20*100:5.1f}%) "
+                    f"  [GPU-VAL-CONQUEST {eval_rs.upper()} {time.time()-t_ev:.1f}s] "
+                    f"CrdH={wrcrd*100:5.1f}%(cq={cq_crd*100:4.1f}%) CrdI={wrcrd_i*100:5.1f}%(cq={cq_crd_i*100:4.1f}%,pl={eval_crowded_i['avg_place']:.1f}) "
+                    f"Frd={wrfrd*100:5.1f}%(cq={cq_frd*100:4.1f}%) Pun={wrpun*100:5.1f}%(cq={cq_pun*100:4.1f}%) "
+                    f"| Exp(1v1={wr2*100:5.1f}%(cq={cq2*100:3.0f}%) 6p={wr6*100:5.1f}%(cq={cq6*100:3.0f}%)) "
+                    f"| Buf+15%={wrb15*100:5.1f}%(cq={cq_b15*100:3.0f}%) "
                     f"| CrdEco(Fac={eval_crowded_h['avg_factories']:.1f} SAM={eval_crowded_h['avg_sams']:.1f} "
                     f"Silo={eval_crowded_h['avg_silos']:.1f} Atm={eval_crowded_h['avg_atoms']:.1f} Hyd={eval_crowded_h['avg_hydro']:.1f}) "
-                    f"| minCore={min_core*100:5.1f}% sel={sel_score*100:5.1f}",
+                    f"| meanCQ={mean_cq*100:5.1f}% sel={sel_score*100:5.1f}",
                     flush=True,
                 )
 
@@ -1421,26 +1456,25 @@ def main() -> None:
                     "roll_wr": roll_wr,
                     "explained_var": explained_var,
                     "val_crowded_wr": wrcrd,
+                    "val_crowded_conq": cq_crd,
                     "val_crowded_imp_wr": wrcrd_i,
-                    "val_crowded_greedy_wr": wrcrd_g,
+                    "val_crowded_imp_conq": cq_crd_i,
                     "val_friends_wr": wrfrd,
+                    "val_friends_conq": cq_frd,
                     "val_punisher_wr": wrpun,
-                    "val_punisher_alive_ticks": eval_punisher["avg_agent_ticks"],
-                    "val_crowded_conq": conq_crd,
+                    "val_punisher_conq": cq_pun,
                     "val_1v1_wr": wr2,
-                    "val_4p_wr": wr4,
+                    "val_1v1_conq": cq2,
                     "val_6p_wr": wr6,
-                    "val_6p_conq": conq_6p,
-                    "val_4p_gh_wr": wr4g,
-                    "val_6p_gh_wr": wr6g,
+                    "val_6p_conq": cq6,
                     "val_6p_b15_wr": wrb15,
-                    "val_6p_b20_wr": wrb20,
+                    "val_6p_b15_conq": cq_b15,
                     "val_crd_factories": eval_crowded_h["avg_factories"],
                     "val_crd_sams": eval_crowded_h["avg_sams"],
                     "val_crd_silos": eval_crowded_h["avg_silos"],
                     "val_crd_atoms": eval_crowded_h["avg_atoms"],
                     "val_crd_hydro": eval_crowded_h["avg_hydro"],
-                    "val_min_core": min_core,
+                    "val_mean_conq": mean_cq,
                     "val_sel_score": sel_score,
                 }
                 history.append(row)
@@ -1471,8 +1505,8 @@ def main() -> None:
                     export_deploy(args.out)
                     torch.save(ckpt_payload, args.checkpoint_dir / "best_strategy.pt")
                     print(
-                        f"  *** NEW BEST StrategyNet {args.arch.upper()} (sel={sel_score*100:.1f}, minCore={min_core*100:.1f}%, "
-                        f"Crd={wrcrd*100:.1f}%, Frd={wrfrd*100:.1f}%, Pun={wrpun*100:.1f}%, 6pExp={wr6*100:.1f}%) -> {args.out} ***",
+                        f"  *** NEW BEST StrategyNet {args.arch.upper()} (sel={sel_score*100:.1f}, meanCQ={mean_cq*100:.1f}%, "
+                        f"CrdCQ={cq_crd*100:.1f}%, FrdCQ={cq_frd*100:.1f}%, PunCQ={cq_pun*100:.1f}%, 6pCQ={cq6*100:.1f}%) -> {args.out} ***",
                         flush=True,
                     )
 

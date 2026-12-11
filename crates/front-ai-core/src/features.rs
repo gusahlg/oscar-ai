@@ -270,21 +270,23 @@ impl AgentRuntimeState {
 
             let prereq_ok = match self.reserve_goal {
                 ReserveGoal::None => true,
-                ReserveGoal::SAM => cities >= 2 && sams < 12,
-                ReserveGoal::Silo => cities >= 2 && silos < 8,
-                ReserveGoal::Hydro => ready_silos > 0,
-                ReserveGoal::MIRV => ready_silos > 0 && cities >= 5,
+                ReserveGoal::SAM => cities >= 2 && sams < 24,
+                ReserveGoal::Silo => cities >= 2 && silos < 12,
+                // Check live Silo ownership (NOT ready_silos > 0!) so a brief 75t cooldown never aborts H-Bomb/MIRV saving!
+                ReserveGoal::Hydro => silos > 0,
+                ReserveGoal::MIRV => silos > 0 && cities >= 5,
             };
 
             let max_hold: u16 = match self.reserve_goal {
-                ReserveGoal::MIRV => 200,
-                ReserveGoal::Hydro => 140,
-                _ => 100,
+                ReserveGoal::MIRV => 360,
+                ReserveGoal::Hydro => 220,
+                _ => 120,
             };
 
             let expired = !prereq_ok
                 || self.reserve_decisions_held >= max_hold
-                || self.reserve_ready_ticks >= 3;
+                || (self.reserve_ready_ticks >= 4 && ready_silos > 0)
+                || self.reserve_ready_ticks >= 25;
 
             if expired {
                 self.reserve_goal = ReserveGoal::None;
@@ -802,6 +804,7 @@ pub fn extract_strategy_obs_with_state(
     let mut q_attackers: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_hostile_strong: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_hostile_edible: Vec<(f64, PlayerId)> = Vec::new();
+    let mut q_naval: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_allies_reqs: Vec<(f64, PlayerId)> = Vec::new();
     let mut q_others: Vec<(f64, PlayerId)> = Vec::new();
 
@@ -853,10 +856,21 @@ pub fn extract_strategy_obs_with_state(
             q_allies_reqs.push((sc, q.id));
             continue;
         }
+        let coastal = reachable_shore_owners.contains(&q.id);
+        if coastal && !is_allied {
+            let ease = (troops / q.troops.max(500.0)).ln().clamp(-1.0, 4.0);
+            let sc_nav = 220.0
+                + ease * 75.0
+                + q_share * 320.0
+                + if q.id == rank1_id { 180.0 } else { 0.0 }
+                + if q.player_type == PlayerType::Human { 55.0 } else if q.player_type == PlayerType::Nation { 35.0 } else { 10.0 }
+                - dist * 80.0;
+            q_naval.push((sc_nav, q.id));
+        }
         let sc = q_share * 350.0
             + if q.id == rank1_id { 250.0 } else { 0.0 }
             + if q.player_type == PlayerType::Human { 60.0 } else { 0.0 }
-            + if reachable_shore_owners.contains(&q.id) { 45.0 } else { 0.0 }
+            + if coastal { 45.0 } else { 0.0 }
             - dist * 50.0;
         q_others.push((sc, q.id));
     }
@@ -864,6 +878,7 @@ pub fn extract_strategy_obs_with_state(
     q_attackers.sort_by(|a, b| b.0.total_cmp(&a.0));
     q_hostile_strong.sort_by(|a, b| b.0.total_cmp(&a.0));
     q_hostile_edible.sort_by(|a, b| b.0.total_cmp(&a.0));
+    q_naval.sort_by(|a, b| b.0.total_cmp(&a.0));
     q_allies_reqs.sort_by(|a, b| b.0.total_cmp(&a.0));
     q_others.sort_by(|a, b| b.0.total_cmp(&a.0));
 
@@ -880,16 +895,18 @@ pub fn extract_strategy_obs_with_state(
             }
         }
     };
-    // Guaranteed priority quotas (sum <= 14, leaving room for overflow & naval targets!):
+    // Guaranteed priority quotas (includes reachable overseas naval targets so continental leaders NEVER go blind!):
     push_unique(&q_leaders, 2);
     push_unique(&q_attackers, 3);
     push_unique(&q_hostile_strong, 4);
     push_unique(&q_hostile_edible, 3);
+    push_unique(&q_naval, 2);
     push_unique(&q_allies_reqs, 2);
-    // Overflow fill: remaining attackers FIRST, then borders, allies, and global/coastal rivals!
+    // Overflow fill: remaining attackers FIRST, then borders, reachable naval targets, allies, and global rivals!
     push_unique(&q_attackers, MAX_ENTITIES);
     push_unique(&q_hostile_strong, MAX_ENTITIES);
     push_unique(&q_hostile_edible, MAX_ENTITIES);
+    push_unique(&q_naval, MAX_ENTITIES);
     push_unique(&q_allies_reqs, MAX_ENTITIES);
     push_unique(&q_others, MAX_ENTITIES);
 
@@ -1239,12 +1256,13 @@ pub fn extract_strategy_obs_with_state(
     if (has_troops && nbrs.contains_key(&0)) || has_tn_shore_boat {
         mil_mask[1] = true; // Expand Terra Nullius (land OR exact amphibious island-hop!)
     }
-    let my_boat_targets: HashSet<PlayerId> = sim
-        .boats
-        .iter()
-        .filter(|b| b.alive && b.owner == pid)
-        .map(|b| sim.owner(b.dst_tile))
-        .collect();
+    let mut my_boat_counts: HashMap<PlayerId, usize> = HashMap::new();
+    for b in &sim.boats {
+        if b.alive && b.owner == pid {
+            *my_boat_counts.entry(sim.owner(b.dst_tile)).or_insert(0) += 1;
+        }
+    }
+    let no_hostile_land_nbr = hostile_nbr_troops.is_empty();
     let in_spawn_imm = sim.tick < sim.start_tick + rules::SPAWN_IMMUNITY_TICKS;
     for slot in 0..MAX_ENTITIES {
         if !entity_valid[slot] {
@@ -1263,8 +1281,10 @@ pub fn extract_strategy_obs_with_state(
             mil_mask[2 + slot] = true; // Land Attack
             mil_mask[2 + MAX_ENTITIES + slot] = true; // Encircle / Flank Attack
         }
-        // Prevent 3-boats-in-8-ticks coastal suicide spam while keeping island-hopping & safe invasions!
-        let boat_tactically_valid = !my_boat_targets.contains(&eid)
+        // Allow coordinated 2-boat assaults on the same overseas target when our continent is clear (`no_hostile_land_nbr`)!
+        let max_boats_same_target = if no_hostile_land_nbr && !shares_land { 2 } else { 1 };
+        let cur_boats_to_target = my_boat_counts.get(&eid).copied().unwrap_or(0);
+        let boat_tactically_valid = cur_boats_to_target < max_boats_same_target
             && (!shares_land || q.num_tiles_owned * 2 >= p.num_tiles_owned);
         if can_hit
             && can_afford_boat_troops
@@ -1404,7 +1424,7 @@ pub fn extract_strategy_obs_with_state(
                 if has_interior_spot || has_ready_silo {
                     econ_mask[8] = true;
                 }
-            } else if cities >= 2 && silos < 8 {
+            } else if cities >= 2 && silos < 12 {
                 let est_ticks = ((silo_cost - gold) as f64) / inc_rate;
                 if gold >= 250_000 || est_ticks <= 280.0 {
                     econ_mask[8] = true;
@@ -1415,7 +1435,7 @@ pub fn extract_strategy_obs_with_state(
                 if front_sim::bots::find_best_sam_tile(sim, pid).is_some() || has_ready_sam {
                     econ_mask[9] = true;
                 }
-            } else if (cities >= 2 && enemy_silos_total > 0 || cities >= 3) && sams < 12 {
+            } else if (cities >= 2 && enemy_silos_total > 0 || cities >= 3) && sams < 24 {
                 let est_ticks = ((sam_cost - gold) as f64) / inc_rate;
                 if gold >= 400_000 || est_ticks <= 340.0 {
                     econ_mask[9] = true;
@@ -1423,7 +1443,7 @@ pub fn extract_strategy_obs_with_state(
             }
             // Action 10: Build Warship (requires ready Port with accessible water tile!)
             if gold >= sim.unit_cost(pid, UnitType::Warship)
-                && p.owned_count(UnitType::Warship) < 4
+                && p.owned_count(UnitType::Warship) < 6
                 && has_ready_port
                 && sim.structures.iter().any(|s| {
                     s.is_ready()
@@ -1438,17 +1458,17 @@ pub fn extract_strategy_obs_with_state(
             if gold >= sam_cost && has_ready_sam {
                 econ_mask[11] = true;
             }
-            // Action 12: Initiate ReserveHydrogenBomb (when ready silo exists and fundable in reasonable time!)
-            if ready_silos > 0 && cities >= 3 && gold < hydro_cost {
+            // Action 12: Initiate ReserveHydrogenBomb (when owning a Silo and fundable in reasonable time!)
+            if silos > 0 && cities >= 3 && gold < hydro_cost {
                 let est_ticks = ((hydro_cost - gold) as f64) / inc_rate;
-                if gold >= 1_000_000 || est_ticks <= 500.0 {
+                if gold >= 1_000_000 || est_ticks <= 550.0 {
                     econ_mask[12] = true;
                 }
             }
             // Action 13: Initiate ReserveMIRV
-            if ready_silos > 0 && cities >= 6 && gold < mirv_cost {
+            if silos > 0 && cities >= 6 && gold < mirv_cost {
                 let est_ticks = ((mirv_cost - gold) as f64) / inc_rate;
-                if gold >= 7_000_000 || est_ticks <= 750.0 {
+                if gold >= 7_000_000 || est_ticks <= 800.0 {
                     econ_mask[13] = true;
                 }
             }

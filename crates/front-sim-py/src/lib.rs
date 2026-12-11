@@ -90,11 +90,12 @@ fn load_map_pool_scaled(
 }
 
 /// Bounded potential function Φ(s) ∈ [0, 1] for Ng et al. potential-based reward shaping `γΦ(s') - Φ(s)`.
-/// - Smooth concave land curve (`0.5*x + 0.5*smoothed_sqrt(x)`) gives 2.3x stronger early-snowball signal
-///   from 0.1%->4% land on crowded Hard/Impossible maps without gradient explosion near zero.
-/// - Counts active Terra Nullius expansion troops (`eff_troops = p.troops + active_tn`) so tick-0 opening
-///   TN bursts NEVER incur an artificial troop-drop penalty while suicidal PvP over-commits still hurt immediately!
-/// - Excludes allied players from `max_enemy_troops` and weights Factory/SAM/Silo economic compounding.
+/// - Smooth concave land curve (`0.55*x + 0.45*smoothed_sqrt(x)`) gives strong snowball signal
+///   from opening expansion through closing out 72%/80% world domination.
+/// - Counts ALL active deployed forces (`home + active_attacks + active_boats`) symmetrically for both
+///   agent and enemies so launching PvP attacks or overseas amphibious invasions NEVER incurs an
+///   artificial negative shaping spike!
+/// - Non-saturating economic scaling `E / (E + 55)` with zero SAM/Silo level clamps + SAM coverage bonus!
 fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
     let p = &sim.players[pid as usize];
     if !p.alive {
@@ -106,63 +107,85 @@ fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
     const EPS: f64 = 0.001;
     let sqrt_eps = EPS.sqrt();
     let land_sqrt = ((land_lin + EPS).sqrt() - sqrt_eps) / ((1.0 + EPS).sqrt() - sqrt_eps);
-    let land_prog = 0.50 * land_lin + 0.50 * land_sqrt;
+    let land_prog = 0.55 * land_lin + 0.45 * land_sqrt;
 
-    let active_tn_troops: f64 = sim
-        .attacks
-        .iter()
-        .filter(|a| a.active && a.attacker == pid && a.target == 0 && !a.retreating)
-        .map(|a| a.troops)
-        .sum();
-    let eff_troops = p.troops + active_tn_troops;
+    // Symmetric total-force accounting (home + active attacks + active transport boats) -> ZERO attack penalty!
+    let mut deployed_by_player = vec![0.0f64; sim.players.len()];
+    for a in &sim.attacks {
+        if a.active && !a.retreating && (a.attacker as usize) < deployed_by_player.len() {
+            deployed_by_player[a.attacker as usize] += a.troops;
+        }
+    }
+    for b in &sim.boats {
+        if b.alive && !b.retreating && (b.owner as usize) < deployed_by_player.len() {
+            deployed_by_player[b.owner as usize] += b.troops as f64;
+        }
+    }
+    let my_total_troops = p.troops + deployed_by_player[pid as usize];
 
     let max_enemy_troops = sim
         .players
         .iter()
         .skip(1)
         .filter(|q| q.alive && q.id != pid && q.player_type != PlayerType::Bot && !sim.is_allied(pid, q.id))
-        .map(|q| q.troops)
+        .map(|q| q.troops + deployed_by_player[q.id as usize])
         .fold(1.0f64, f64::max);
-    let global_troop_share = (eff_troops / (eff_troops + max_enemy_troops)).clamp(0.0, 1.0);
+    let troop_pot = (my_total_troops / (my_total_troops + max_enemy_troops + 1.0)).clamp(0.0, 1.0);
 
-    // Local bordering-neighbor readiness against top-2 hostile bordering rivals (uses home `p.troops` when bordered
-    // so over-committing PvP next to hostile neighbors hurts immediately, and `eff_troops` when unbordered!)
-    let nbrs = sim.border_neighbors(pid);
-    let mut b_max1 = 0.0f64;
-    let mut b_max2 = 0.0f64;
-    for (&nid, _) in &nbrs {
-        if nid == 0 || sim.is_allied(pid, nid) {
+    // Smooth non-saturating economic & nuclear-defense scaling (NO clamps on SAMs/Silos/Factories!)
+    let my_econ = (p.owned_count(UnitType::City) as f64) * 1.0
+        + (p.owned_count(UnitType::Port) as f64) * 1.3
+        + (p.owned_count(UnitType::Factory) as f64) * 2.0
+        + (p.owned_count(UnitType::SAMLauncher) as f64) * 3.5
+        + (p.owned_count(UnitType::MissileSilo) as f64) * 3.0
+        + (p.owned_count(UnitType::Warship) as f64) * 1.5;
+    let econ_raw = (my_econ / (my_econ + 55.0)).clamp(0.0, 1.0);
+
+    // Value-weighted SAM coverage bonus when enemies field Silos or we have substantial economy
+    let mut any_enemy_silo = false;
+    let mut my_sams: Vec<(u32, i64)> = Vec::new();
+    for s in &sim.structures {
+        if !s.alive {
             continue;
         }
-        let q = &sim.players[nid as usize];
-        if !q.alive || q.player_type == PlayerType::Bot {
-            continue;
-        }
-        let qt = q.troops;
-        if qt >= b_max1 {
-            b_max2 = b_max1;
-            b_max1 = qt;
-        } else if qt > b_max2 {
-            b_max2 = qt;
+        if s.owner == pid {
+            if s.is_ready() && s.unit_type == UnitType::SAMLauncher {
+                let r = sim
+                    .map
+                    .scaled_radius(front_sim::rules::sam_range_full(sim.config.ruleset, s.level));
+                my_sams.push((s.tile, (r * r) as i64));
+            }
+        } else if s.unit_type == UnitType::MissileSilo && !sim.is_allied(pid, s.owner) {
+            any_enemy_silo = true;
         }
     }
-    let local_readiness = if b_max1 > 0.0 {
-        let local_threat = b_max1 + b_max2;
-        (p.troops / (p.troops + local_threat)).clamp(0.0, 1.0)
+    let econ_prog = if any_enemy_silo || my_econ >= 12.0 {
+        let mut tot_w = 0.0f64;
+        let mut cov_w = 0.0f64;
+        for s in &sim.structures {
+            if !s.alive || s.owner != pid {
+                continue;
+            }
+            let w = match s.unit_type {
+                UnitType::City => 2.0 * (s.level as f64),
+                UnitType::MissileSilo => 2.5 * (s.level as f64),
+                UnitType::Factory | UnitType::Port => 1.5 * (s.level as f64),
+                _ => 0.0,
+            };
+            if w > 0.0 {
+                tot_w += w;
+                if my_sams.iter().any(|&(st, r2)| sim.map.dist_sq(st, s.tile) <= r2) {
+                    cov_w += w;
+                }
+            }
+        }
+        let cov_frac = if tot_w > 0.0 { (cov_w / tot_w).clamp(0.0, 1.0) } else { 0.0 };
+        0.78 * econ_raw + 0.22 * cov_frac
     } else {
-        (eff_troops / (eff_troops + max_enemy_troops)).clamp(0.0, 1.0)
+        econ_raw
     };
-    let troop_pot = 0.60 * local_readiness + 0.40 * global_troop_share;
 
-    // Economic & nuclear-defense scaling (rewards Factories, SAM umbrellas, and Silos!)
-    let my_econ = (p.owned_count(UnitType::City) as f64) * 1.0
-        + (p.owned_count(UnitType::Port) as f64) * 1.2
-        + (p.owned_count(UnitType::Factory) as f64) * 1.8
-        + (p.owned_count(UnitType::SAMLauncher).min(8) as f64) * 3.0
-        + (p.owned_count(UnitType::MissileSilo).min(5) as f64) * 2.5;
-    let econ_prog = (my_econ / 75.0).clamp(0.0, 1.0);
-
-    (0.56 * land_prog + 0.24 * troop_pot + 0.20 * econ_prog) as f32
+    (0.68 * land_prog + 0.12 * troop_pot + 0.20 * econ_prog) as f32
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -459,38 +482,40 @@ impl SingleEnv {
                     }
                 });
 
-            // Calibrated Conquest & Crowded Dominance Utility:
-            // - TRUE CONQUEST (hitting 72%/80% win threshold) pays +3.00..+3.40 (huge closing incentive!)
-            // - Crowded/Friends #1 timeout pays +1.10 + 0.80 * land_prog (+1.25 at 15% land -> +1.85 at 65% land),
-            //   keeping full PPO gradient weight on Hard/Impossible Crowded/Friends lobbies while still paying
-            //   a massive +1.30..+1.70 bonus for pushing across the 72%/80% conquest finish line!
-            // - Standard 1v1/4p/6p suites keep +1.00 timeout / +2.40..+2.75 conquest cleanly.
-            if won {
+            // Conquest-First Terminal Utility (ELIMINATES passive timeout-win turtling!):
+            // - TRUE WORLD DOMINATION (hitting 72%/80% threshold OR sole remaining non-bot survivor): +3.20..+3.60!
+            // - Passive timeout at max_ticks while other non-bots remain alive: ONLY +0.15 * land_prog (#1)
+            //   or +0.08 * land_prog (#2..N) — strictly dominated 25x by actually conquering the map!
+            // - Defeat (killed): 0.0 (+ tiny 0.05 * rank_frac in crowded lobbies for early survival gradient).
+            let alive_other_non_bots = self
+                .sim
+                .players
+                .iter()
+                .skip(1)
+                .filter(|q| q.alive && q.id != self.agent_id && q.player_type != PlayerType::Bot)
+                .count();
+            let total_elimination_win = !agent_dead && alive_other_non_bots == 0 && won;
+            let true_conquest = conquest || total_elimination_win;
+
+            let non_fallout = self.sim.non_fallout_land().max(1) as f32;
+            let win_frac = (self.sim.config.win_threshold_tenths as f32 / 1000.0).max(0.1);
+            let land_prog = ((self.sim.players[self.agent_id as usize].num_tiles_owned as f32)
+                / non_fallout
+                / win_frac)
+                .clamp(0.0, 1.0);
+
+            if true_conquest {
                 let speed = 1.0
                     - (self.sim.tick as f32 / self.sim.config.max_ticks.max(1) as f32)
                         .clamp(0.0, 1.0);
-                if matches!(
-                    self.lobby_family,
-                    LobbyFamily::CrowdedNations
-                        | LobbyFamily::FriendsAndNations
-                        | LobbyFamily::PunisherFriends
-                ) {
-                    if conquest {
-                        reward += 3.00 + 0.40 * speed;
-                    } else {
-                        let non_fallout = self.sim.non_fallout_land().max(1) as f32;
-                        let win_frac = (self.sim.config.win_threshold_tenths as f32 / 1000.0).max(0.1);
-                        let land_prog = ((self.sim.players[self.agent_id as usize].num_tiles_owned as f32)
-                            / non_fallout
-                            / win_frac)
-                            .clamp(0.0, 1.0);
-                        reward += 1.10 + 0.80 * land_prog;
-                    }
-                } else if conquest {
-                    reward += 2.40 + 0.35 * speed;
+                reward += 3.20 + 0.40 * speed;
+            } else if !agent_dead {
+                // Survived to timeout WITHOUT closing out world domination — small progress credit ONLY!
+                reward += if won {
+                    0.15 * land_prog
                 } else {
-                    reward += 1.00;
-                }
+                    0.08 * land_prog
+                };
             } else if matches!(
                 self.lobby_family,
                 LobbyFamily::CrowdedNations
@@ -498,11 +523,9 @@ impl SingleEnv {
                     | LobbyFamily::PunisherFriends
             ) && self.initial_humans > 1
             {
-                // Small bounded placement signal (<= +0.10 vs +1.5..+3.4 win) so Hard/Impossible climbs
-                // from rank #25 to top-3 still get clean advantage gradient without outweighing winning!
                 let denom = (self.initial_humans.saturating_sub(1)).max(1) as f32;
                 let rank_frac = (1.0 - ((place.saturating_sub(1) as f32) / denom)).clamp(0.0, 1.0);
-                reward += 0.10 * rank_frac;
+                reward += 0.05 * rank_frac;
             }
 
             // Record episode telemetry before reset
@@ -510,7 +533,7 @@ impl SingleEnv {
             if won {
                 self.telemetry.wins += 1;
             }
-            if conquest {
+            if true_conquest {
                 self.telemetry.conquest_wins += 1;
             }
             self.telemetry.factories_built += self.agent_state.factories_built as u64;

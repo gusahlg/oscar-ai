@@ -44,7 +44,7 @@ impl SamplingConfig {
             ratio_temp: 0.0,
             econ_temp: 0.85,
             spc_temp: 0.85,
-            min_p: 0.025,
+            min_p: 0.015,
         }
     }
 
@@ -1632,8 +1632,10 @@ fn sample_masked_minp(
     let mut keep = mask.to_vec();
     if min_p > 0.0 {
         let base_p = softmax_masked(logits, mask);
+        let max_p = base_p.iter().copied().fold(0.0f32, f32::max);
+        let thresh = min_p * max_p;
         for i in 0..keep.len() {
-            keep[i] = mask[i] && (base_p[i] >= min_p || i == best_i);
+            keep[i] = mask[i] && (base_p[i] >= thresh || i == best_i);
         }
     }
     let inv_t = 1.0 / temp.max(0.05);

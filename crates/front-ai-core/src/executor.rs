@@ -227,7 +227,13 @@ pub fn execute_strategy_decision_with_state(
         None
     };
 
-    // 1. Special Head FIRST (Nukes reserve gold before Economy; BreakAlliance happens before Attack!)
+    // 1. Joint Spending & Diplomacy Sequencing:
+    //   1A) Diplomacy (BreakAlliance BEFORE Attack; AllianceRequest skips mil target)
+    //   1B) Priority Superweapons (HydrogenBomb / MIRV / SAM-baiting Atom when gold >= H-Bomb+Atom)
+    //   2)  Economy / ReserveGoal (so discretionary 750k Atoms NEVER drain gold out from under
+    //       a chosen SAM/Factory/Silo/City or newly-initiated ReserveGoal!)
+    //   2B) Discretionary Atom Bomb ONLY from remaining budget if no ReserveGoal is active!
+    let mut deferred_atom_target: Option<PlayerId> = None;
     if dec.special_action > 0 && obs.special_mask[dec.special_action] {
         let s_act = dec.special_action - 1;
         let kind = s_act / MAX_ENTITIES;
@@ -236,24 +242,21 @@ pub fn execute_strategy_decision_with_state(
             let target_id = obs.entity_ids[slot];
             match kind {
                 0 => {
-                    // Atom Bomb: if we already have >= 5M gold (SAM-baiting!), hit their densest core;
-                    // otherwise pick highest-value un-SAM'd cluster!
-                    let bait_mode = sim.players[pid as usize].gold >= sim.unit_cost(pid, UnitType::HydrogenBomb);
-                    let target_tile = if bait_mode {
-                        find_densest_enemy_core(sim, pid, target_id, true)
-                    } else {
-                        find_best_nuke_target(sim, pid, Some(target_id), true)
-                            .or_else(|| find_densest_enemy_core(sim, pid, target_id, false))
-                    };
-                    if let Some(tile) = target_tile {
-                        let a = GameAction::BuildUnit {
-                            unit_type: UnitType::AtomBomb,
-                            tile,
-                        };
-                        if sim.apply_action(pid, a.clone()) {
-                            executed.push(a);
-                            state.atoms_fired += 1;
+                    let gold_now = sim.players[pid as usize].gold;
+                    let bait_mode = gold_now >= sim.unit_cost(pid, UnitType::HydrogenBomb) + sim.unit_cost(pid, UnitType::AtomBomb);
+                    if bait_mode {
+                        if let Some(tile) = find_densest_enemy_core(sim, pid, target_id, true) {
+                            let a = GameAction::BuildUnit {
+                                unit_type: UnitType::AtomBomb,
+                                tile,
+                            };
+                            if sim.apply_action(pid, a.clone()) {
+                                executed.push(a);
+                                state.atoms_fired += 1;
+                            }
                         }
+                    } else {
+                        deferred_atom_target = Some(target_id);
                     }
                 }
                 1 => {
@@ -493,6 +496,26 @@ pub fn execute_strategy_decision_with_state(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // 2B. Discretionary Atom Bomb ONLY from remaining budget when no ReserveGoal is active!
+    if let Some(target_id) = deferred_atom_target {
+        if state.reserve_goal == ReserveGoal::None
+            && sim.players[pid as usize].gold >= sim.unit_cost(pid, UnitType::AtomBomb)
+        {
+            let target_tile = find_best_nuke_target(sim, pid, Some(target_id), true)
+                .or_else(|| find_densest_enemy_core(sim, pid, target_id, false));
+            if let Some(tile) = target_tile {
+                let a = GameAction::BuildUnit {
+                    unit_type: UnitType::AtomBomb,
+                    tile,
+                };
+                if sim.apply_action(pid, a.clone()) {
+                    executed.push(a);
+                    state.atoms_fired += 1;
                 }
             }
         }
@@ -855,28 +878,46 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
     let dps = p.owned_count(UnitType::DefensePost);
     let silos = p.owned_count(UnitType::MissileSilo);
     let sams = p.owned_count(UnitType::SAMLauncher);
+    let warships = p.owned_count(UnitType::Warship);
 
     let city_structs = sim.structures.iter().filter(|s| s.alive && s.owner == pid && s.unit_type == UnitType::City).count();
     let port_structs = sim.structures.iter().filter(|s| s.alive && s.owner == pid && s.unit_type == UnitType::Port).count();
     let fac_structs = sim.structures.iter().filter(|s| s.alive && s.owner == pid && s.unit_type == UnitType::Factory).count();
 
+    let non_fallout = sim.non_fallout_land().max(1) as f64;
+    let my_share = (p.num_tiles_owned as f64) / non_fallout;
+    let covered_econ_frac = obs.global[60] as f64; // Level-weighted SAM coverage across Cities/Factories/Ports/Silos!
+    let hostile_nbr_count = (obs.global[97] * 6.0).round() as usize;
+
     let any_enemy_has_silo = sim.structures.iter().any(|s| {
         s.alive && s.owner != pid && s.unit_type == UnitType::MissileSilo && !sim.is_allied(pid, s.owner)
     });
-    // Build SAM #1 (1.5M) as soon as eco is rolling & enemy has a Silo (or C>=5); ONLY build SAM #2 (3M) once C>=7!
-    let desired_sams = if any_enemy_has_silo {
-        if cities >= 7 { 2 } else { 1 }
-    } else if cities >= 6 && (ports + factories) >= 6 {
-        1
+    // Coverage-driven SAM Umbrella (balanced: 4-8 SAMs covering core hubs, NOT 18 SAMs starving Factories/H-Bombs!):
+    let max_desired_sams = (2 + (my_share * 14.0) as u32).clamp(2, 8);
+    let need_new_sam_site = (any_enemy_has_silo || my_share > 0.14 || cities >= 5)
+        && cities >= 3
+        && (ports + factories) >= 2
+        && sams < max_desired_sams
+        && (sams == 0 || covered_econ_frac < 0.72);
+    let desired_sam_levels = if any_enemy_has_silo {
+        (2 + (my_share * 16.0) as u32).clamp(2, 10)
+    } else if my_share > 0.20 || cities >= 7 {
+        (1 + (my_share * 10.0) as u32).clamp(1, 5)
     } else {
         0
     };
-    let need_sam_urgently = any_enemy_has_silo && cities >= 3 && (ports + factories) >= 3 && sams == 0;
+    let need_sam_upgrade = !need_new_sam_site
+        && any_enemy_has_silo
+        && sams < desired_sam_levels
+        && obs.econ_mask[11];
+    let need_sam_urgently = any_enemy_has_silo
+        && cities >= 3
+        && (ports + factories) >= 2
+        && sams < max_desired_sams
+        && (sams == 0 || covered_econ_frac < 0.50);
 
-    // --- 1. Special Head (H-Bomb/MIRV Superweapons, SAM-Baiting Atom Salvos, & FFA Trade Diplomacy!) ---
+    // --- 1. Special Head (H-Bomb/MIRV Superweapons, Targeted SAM-Baiting, & Aggressive Endgame Diplomacy!) ---
     let mut special_action = 0usize;
-    let non_fallout = sim.non_fallout_land().max(1) as f64;
-    let my_share = (p.num_tiles_owned as f64) / non_fallout;
 
     let mut best_mirv: Option<(f32, usize)> = None;
     let mut best_hydro: Option<(f32, usize)> = None;
@@ -896,6 +937,12 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
     let atom_cost = sim.unit_cost(pid, UnitType::AtomBomb);
     let mirv_cost = sim.unit_cost(pid, UnitType::MIRV);
     let ready_silos = (obs.global[18] * 5.0).round() as u32;
+    let planning_mirv = my_share > 0.28
+        && silos >= 2
+        && covered_econ_frac >= 0.78
+        && alive_non_bots >= 3
+        && gold >= 8_000_000
+        && gold < mirv_cost;
 
     for slot in 0..MAX_ENTITIES {
         if !obs.entity_valid[slot] {
@@ -909,48 +956,71 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
         let has_req = e[6] > 0.5;
         let is_traitor = e[7] > 0.5;
         let q_share = e[10];
+        let q_silos = e[21] * 4.0;
         let q_sams = e[22] * 4.0;
         let nuke_val = e[23];
         let is_leader = e[27] > 0.5;
+        let target_in_flight_nuke = e[31] > 0.5;
+        let sam_on_cd = e[30] > 0.45;
 
         // MIRV: annihilate the strongest rival when affordable!
-        if obs.special_mask[1 + MAX_ENTITIES * 2 + slot] && (is_leader || q_share > 0.14) {
-            let sc = q_share * 10.0 + nuke_val * 2.0 + if is_leader { 4.0 } else { 0.0 };
+        if obs.special_mask[1 + MAX_ENTITIES * 2 + slot] && (is_leader || q_share > 0.08 || q_silos >= 1.0) {
+            let sc = q_share * 10.0 + nuke_val * 2.5 + q_silos * 1.5 + if is_leader { 4.0 } else { 0.0 };
             if best_mirv.map_or(true, |(bs, _)| sc > bs) {
                 best_mirv = Some((sc, 1 + MAX_ENTITIES * 2 + slot));
             }
         }
-        // Hydrogen Bomb: devastating 100-tile radius wipe (kills enemy core + troops!)
-        // If enemy has SAMs and we have >= 2 ready silos & enough gold for Atom+Hydro, bait SAM first!
-        let enemy_in_flight_nuke = sim.nukes.iter().any(|n| n.alive && n.owner == pid);
-        let bait_first = q_sams >= 0.5 && !enemy_in_flight_nuke && ready_silos >= 2 && gold >= hydro_cost + atom_cost;
-        if obs.special_mask[1 + MAX_ENTITIES + slot] && !bait_first && (is_leader || q_share > 0.10 || is_border) && q_share > 0.06 {
-            let sc = q_share * 8.0 + nuke_val * 4.0 + if is_border { 3.0 } else { 0.0 } + if is_leader { 3.0 } else { 0.0 };
+        // Hydrogen Bomb: devastating wipe against any major rival, silo power, or overseas fortress!
+        // Targeted SAM-baiting: only check in-flight nuke targeting THIS entity (`e[31]`)!
+        let bait_first = q_sams >= 0.5
+            && !sam_on_cd
+            && !target_in_flight_nuke
+            && ready_silos >= 2
+            && gold >= hydro_cost + atom_cost;
+        if obs.special_mask[1 + MAX_ENTITIES + slot]
+            && !planning_mirv
+            && !bait_first
+            && (is_leader || q_share > 0.03 || q_silos >= 1.0 || nuke_val > 0.25)
+        {
+            let sc = q_share * 8.0
+                + nuke_val * 4.5
+                + q_silos * 2.5
+                + if is_border { 2.5 } else { 0.0 }
+                + if is_leader { 3.0 } else { 0.0 }
+                + if sam_on_cd || q_sams < 0.5 { 3.0 } else { 0.0 };
             if best_hydro.map_or(true, |(bs, _)| sc > bs) {
                 best_hydro = Some((sc, 1 + MAX_ENTITIES + slot));
             }
         }
-        // SAM-baiting Atom Bomb immediately before H-Bomb, OR high-ROI Atom strike on un-SAM'd enemy core!
-        let sam_bait_atom = bait_first && (is_leader || q_share > 0.10);
-        let surgical_atom = !need_sam_urgently
-            && cities >= 3
+        // SAM-baiting Atom Bomb directly before H-Bomb, OR high-ROI Atom strike ONLY when SAM dome is solid & gold surplus!
+        let sam_bait_atom = bait_first && (is_leader || q_share > 0.05 || q_silos >= 1.0);
+        let surgical_atom = !need_new_sam_site
+            && !need_sam_urgently
+            && !planning_mirv
+            && covered_econ_frac >= 0.72
+            && sams >= 1
+            && cities >= 4
             && q_sams < 0.5
-            && (nuke_val > 0.18 || (is_border && e[18] > 0.15))
-            && gold >= atom_cost + 400_000
-            && (sim.tick % 60 < 10);
+            && (q_silos >= 1.0 || nuke_val > 0.22 || (is_border && e[18] > 0.15))
+            && gold >= atom_cost + 800_000
+            && (sim.tick % 48 < 8);
         if obs.special_mask[1 + slot] && (sam_bait_atom || surgical_atom) {
-            let sc = (if sam_bait_atom { 20.0 } else { 0.0 }) + q_share * 6.0 + nuke_val * 4.0 + if is_border { 2.5 } else { 0.0 };
+            let sc = (if sam_bait_atom { 20.0 } else { 0.0 })
+                + q_share * 6.0
+                + nuke_val * 4.0
+                + q_silos * 3.0
+                + if is_border { 2.5 } else { 0.0 };
             if best_atom.map_or(true, |(bs, _)| sc > bs) {
                 best_atom = Some((sc, 1 + slot));
             }
         }
-        // FFA Diplomacy: NEVER box yourself in!
-        // In crowded Nation lobbies (>8 non-bots), cap at 1 strong strategic ally (NEVER ally weak edible neighbors!);
-        // in 5-6p peer FFA, allow up to 2 allies; in 3-4p FFA, at most 1!
-        let max_allies = if alive_non_bots > 10 {
+        // FFA Diplomacy: NEVER box yourself in or protect allies once we can sweep the map!
+        let max_allies = if my_share > 0.34 {
+            0
+        } else if alive_non_bots > 10 {
             1
         } else if alive_non_bots >= 5 {
-            2
+            1
         } else if alive_non_bots >= 3 {
             1
         } else {
@@ -967,10 +1037,10 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
             && max_allies > 0
             && !is_bot
             && !is_traitor
-            && my_share < 0.40
+            && my_share < 0.32
             && active_allies < max_allies
             && (has_other_hostile_border || obs.mil_mask[1])
-            && (!is_nation || (q_share as f64) >= my_share * 0.85)
+            && (!is_nation || (q_share as f64) >= my_share * 0.90)
             && (has_req || (is_border && sim.tick > sim.start_tick + 120))
         {
             let sc = q_share * 5.0 + if has_req { 3.0 } else { 0.0 } + if is_border { 2.0 } else { 0.0 };
@@ -978,18 +1048,18 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
                 best_ally = Some((sc, 1 + MAX_ENTITIES * 3 + slot));
             }
         }
-        // Break alliance cleanly when:
-        // (1) Last 2 players remain, OR
-        // (2) Ready to sweep victory (>48% land & 1.6x stronger), OR
-        // (3) BOXED IN behind allies (no TN border & no non-allied land neighbor & troops >= 55% cap!)
+        // Break alliance ruthlessly when:
+        // (1) Last 3 players remain, OR
+        // (2) Dominant lead (>34% land) & target is weaker or we have no other land border, OR
+        // (3) Boxed in behind allies!
         let boxed_in_by_allies = is_border
             && !obs.mil_mask[1]
             && !has_other_hostile_border
-            && troop_ratio > 0.55;
+            && troop_ratio > 0.45;
         if obs.special_mask[1 + MAX_ENTITIES * 4 + slot]
             && is_allied
-            && (alive_non_bots <= 2
-                || (my_share > 0.48 && sim.players[eid as usize].troops < troops * 0.62)
+            && (alive_non_bots <= 3
+                || (my_share > 0.34 && (hostile_nbr_count == 0 || sim.players[eid as usize].troops < troops * 0.72))
                 || boxed_in_by_allies)
         {
             let b_sc = (10.0 - sim.players[eid as usize].troops / troops.max(1.0)) as f32;
@@ -1011,31 +1081,48 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
         special_action = a;
     }
 
-    // --- 2. Economy Head (GRANDMASTER RAIL-HUB STACKING -> SAM DOME -> DOUBLE-SILO HYDROGEN BOMB FACTORY!) ---
+    // --- 2. Economy Head (RELENTLESS SCALING: NO FLAT CEILINGS, COVERAGE-DRIVEN SAM DOME, MULTI-SILO H-BOMB ENGINE, WARSHIPS!) ---
     let mut econ_action = 0usize;
     let sam_cost = sim.unit_cost(pid, UnitType::SAMLauncher);
 
-    // Never stall cheap 125k/250k structures to save for SAM; only reserve gold once gold >= 750k!
-    let save_for_sam = need_sam_urgently && gold < sam_cost && gold >= 750_000;
-    // Once core engine is booming (C>=6, F>=4, P>=3, S>=1, SAMs up), save aggressively for Hydrogen Bombs (5M)!
-    let eco_roaring = cities >= 6 && (factories + ports) >= 6 && silos >= 1 && sams >= desired_sams;
-    let save_for_hydro = eco_roaring && gold >= 1_500_000 && gold < hydro_cost;
-    let save_for_mirv = cities >= 12 && (factories + ports) >= 10 && silos >= 2 && sams >= desired_sams
-        && gold >= 15_000_000 && gold < mirv_cost;
+    // Reserve for SAM dome whenever uncovered value is threatened and gold >= 450k (don't stall tiny 125k builds early!)
+    let save_for_sam = (need_sam_urgently || need_new_sam_site) && gold < sam_cost && gold >= 450_000;
+    // Once SAM umbrella + core engine are online, save aggressively for 5M Hydrogen Bombs (and 35M MIRV when dominant)!
+    let eco_roaring = cities >= 5
+        && (factories + ports) >= 5
+        && silos >= 1
+        && sams >= 1
+        && (covered_econ_frac >= 0.55 || sams >= max_desired_sams);
+    let save_for_mirv = planning_mirv && obs.econ_mask[13];
+    let save_for_hydro = !save_for_mirv && eco_roaring && gold >= 1_100_000 && gold < hydro_cost && obs.econ_mask[12];
+    let desired_silos = (1 + (my_share * 10.0) as u32).clamp(1, 5);
+    let desired_warships = if ports >= 1 && obs.global[55] > 0.5 {
+        if hostile_nbr_count == 0 {
+            ports.clamp(2, 5)
+        } else {
+            (ports / 2).clamp(1, 3)
+        }
+    } else {
+        0
+    };
 
     if need_sam_urgently && obs.econ_mask[9] {
         econ_action = 9;
-    } else if save_for_hydro && obs.econ_mask[12] {
-        econ_action = 12;
-    } else if save_for_mirv && obs.econ_mask[13] {
+    } else if save_for_mirv {
         econ_action = 13;
-    } else if cities >= 3 && total_in > troops * 0.30 && dps < 2 && obs.econ_mask[7] && !save_for_sam {
+    } else if save_for_hydro {
+        econ_action = 12;
+    } else if need_new_sam_site && obs.econ_mask[9] {
+        econ_action = 9;
+    } else if need_sam_upgrade && obs.econ_mask[11] {
+        econ_action = 11;
+    } else if cities >= 3 && total_in > troops * 0.28 && dps < 3 && obs.econ_mask[7] && !save_for_sam {
         econ_action = 7;
-    } else if !save_for_sam && !save_for_hydro && !save_for_mirv {
-        // Build 2-3 hub Cities/Factories/Ports inside our rail cluster first, then UPGRADE inside the SAM dome!
-        let city_act = if city_structs >= 2 && (sams >= 1 || city_structs >= 3) && obs.econ_mask[2] { 2 } else { 1 };
-        let fac_act = if fac_structs >= 2 && obs.econ_mask[6] { 6 } else { 5 };
-        let port_act = if port_structs >= 2 && obs.econ_mask[4] { 4 } else { 3 };
+    } else if !save_for_sam {
+        // Dynamic hub stacking + expansion: NEVER stop building Cities/Factories/Ports/Silos/Warships!
+        let city_act = if city_structs >= 2 && (sams >= 1 || city_structs >= 4) && obs.econ_mask[2] { 2 } else { 1 };
+        let fac_act = if fac_structs >= 2 && (sams >= 1 || fac_structs >= 4) && obs.econ_mask[6] { 6 } else { 5 };
+        let port_act = if port_structs >= 2 && (sams >= 1 || port_structs >= 4) && obs.econ_mask[4] { 4 } else { 3 };
 
         let mut best_eco: Option<(u64, usize)> = None;
         let consider = |best: &mut Option<(u64, usize)>, act: usize, ut: UnitType, weight: f64, mask: &[bool; NUM_ECON_ACTIONS]| {
@@ -1047,59 +1134,60 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
             }
         };
 
-        // City #1 (125k) -> Factory #1 (125k) -> Port #1 (125k) -> Stack Rail Hub relentlessly!
-        if cities < 16 {
-            let cw = if cities == 0 {
-                4.5
-            } else if cities < 4 {
-                1.65
-            } else if cities < 8 {
-                1.25
-            } else {
-                0.90
-            };
-            consider(&mut best_eco, city_act, UnitType::City, cw, &obs.econ_mask);
-        }
-        if cities >= 1 && factories < 10 {
+        // City scales max_troops + regen forever; Factory scales rail gold forever; Port scales trade gold forever!
+        let cw = if cities == 0 {
+            5.0
+        } else if cities < 4 {
+            1.80
+        } else if cities < 12 {
+            1.35
+        } else {
+            1.05
+        };
+        consider(&mut best_eco, city_act, UnitType::City, cw, &obs.econ_mask);
+
+        if cities >= 1 {
             let fw = if factories == 0 {
-                3.0
+                3.2
             } else if factories < 4 {
-                1.90
-            } else if factories < 7 {
-                1.35
+                2.05
+            } else if factories < 10 {
+                1.55
             } else {
-                0.90
+                1.15
             };
             consider(&mut best_eco, fac_act, UnitType::Factory, fw, &obs.econ_mask);
-        }
-        if cities >= 1 && ports < 10 {
+
             let pw = if ports == 0 {
-                2.5
+                2.6
             } else if ports < 4 {
-                1.70
-            } else if ports < 7 {
-                1.25
+                1.80
+            } else if ports < 10 {
+                1.35
             } else {
-                0.85
+                1.00
             };
             consider(&mut best_eco, port_act, UnitType::Port, pw, &obs.econ_mask);
         }
+
+        // Build Warships to protect amphibious invasions & raid enemy trade ships!
+        if warships < desired_warships && cities >= 3 && obs.econ_mask[10] {
+            let ww = if hostile_nbr_count == 0 { 1.90 } else { 1.25 };
+            consider(&mut best_eco, 10, UnitType::Warship, ww, &obs.econ_mask);
+        }
+
         if let Some((_, act)) = best_eco {
             econ_action = act;
         }
-        // Build Silo #1 early (C>=3, F+P>=3) & SAM dome & Silo #2 for SAM-baiting double salvos!
-        if cities >= 3 && (ports + factories) >= 3 {
-            if sams < desired_sams && obs.econ_mask[9] {
-                econ_action = 9;
-            } else if silos == 0 && obs.econ_mask[8] {
-                econ_action = 8;
-            } else if silos < 2 && cities >= 5 && (ports + factories) >= 5 && obs.econ_mask[8] {
+        // Prioritize Silo expansion early & continuously so we can launch rapid H-Bomb/MIRV salvos!
+        if cities >= 3 && (ports + factories) >= 3 && silos < desired_silos && obs.econ_mask[8] {
+            if silos == 0 || (cities >= 5 && (ports + factories) >= 5) {
                 econ_action = 8;
             }
         }
     }
 
-    // --- 3. Military & Ratio Head (42.2% Peak-Interest Survival + Surgical TN + Opportunistic Kill-Strokes!) ---
+    // --- 3. Military & Ratio Head (Opening Tempo + Relentless Land Steamrolling + Coordinated Overseas Invasions!) ---
     let mut mil_action = 0usize;
     let mut ratio_action = 0usize;
 
@@ -1114,22 +1202,26 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
             1 // 20%
         };
     }
-    // B. Retreat stalled hopeless PvP attack (saves 75% troops!)
+    // B. Retreat ONLY truly hopeless outnumbered PvP attacks (NEVER self-cancel our own winning 20% waves!)
     else if obs.mil_mask[50]
         && sim.attacks.iter().any(|a| {
+            let qt = sim.players[a.target as usize].troops;
             a.active
                 && a.attacker == pid
                 && a.target != 0
                 && !a.retreating
-                && a.troops * 2.4 < sim.players[a.target as usize].troops
+                && a.troops * 2.5 < qt
+                && (troops + a.troops) * 1.15 < qt
         })
     {
         mil_action = 50;
     } else {
-        // C. Evaluate attackable targets (strict reserve discipline so we NEVER get eaten in 6p FFA!)
+        // C. Budget-based Conquest Campaign (keeps 35-42% compound-interest peak regen early,
+        //    then relentlessly multi-front steamrolls & invades overseas when dominant or hostNbr==0!)
         let mut best_bot: Option<(f64, usize, usize)> = None;
         let mut best_pvp: Option<(f64, usize, usize)> = None;
         let mut best_boat: Option<(f64, usize, usize)> = None;
+        let dominant = my_share > 0.22;
 
         for slot in 0..MAX_ENTITIES {
             if !obs.entity_valid[slot] {
@@ -1143,15 +1235,16 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
             let enc = obs.entities[slot][17] as f64;
             let third_party = obs.entities[slot][16] as f64;
             let has_dp = obs.entities[slot][18] > 0.15;
+            let post20_safe = obs.entities[slot][45] as f64; // (0.80*troops / other_hostile) / 3.0
+            let post48_safe = obs.entities[slot][44] as f64;
 
             if obs.mil_mask[2 + slot] {
                 if q.player_type == PlayerType::Bot {
-                    // Clean, high-reserve Bot farming (never drop below 30% in FFA where neighbors watch!)
                     let bot_gold_bonus = ((q.gold as f64) / 100_000.0).min(5.0);
-                    let min_tr = if alive_non_bots <= 2 { 0.36 } else { 0.40 };
-                    if my_out < q.troops * 1.15 && ratio > 1.45 && troop_ratio > min_tr {
+                    let min_tr = if dominant || alive_non_bots <= 2 { 0.30 } else { 0.38 };
+                    if my_out < q.troops * 1.25 && ratio > 1.40 && troop_ratio > min_tr {
                         let sc = 6.5 + ratio.ln() * 2.5 + enc * 4.5 + bot_gold_bonus * 1.5;
-                        let r_idx = if ratio > 3.2 { 0 } else if ratio > 2.0 { 1 } else { 2 };
+                        let r_idx = if ratio > 3.5 { 0 } else if ratio > 2.0 { 1 } else { 2 };
                         let act = if enc > 0.55 && enc < 0.88 && obs.mil_mask[1] && q.gold < 120_000 {
                             18 + slot
                         } else {
@@ -1162,33 +1255,37 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
                         }
                     }
                 } else {
-                    // Disciplined, lethal PvP: NEVER bleed troops in equal fights; strike HARD on knockouts,
-                    // freshly-nuked targets, traitors, and third-partied victims!
-                    let knockout = ratio > 2.5 && troops >= 25_000.0 && troop_ratio > 0.20;
+                    // Disciplined early compound-interest PvP -> Relentless mid/late conquest steamrolling!
+                    let knockout = ratio > 2.3 && troops >= 25_000.0 && troop_ratio > 0.24;
                     let pressing_kill = my_out > q.troops * 0.55 && troop_ratio > 0.28;
-                    let strong_hammer = ratio > 1.45 && troop_ratio > 0.44;
+                    let dominant_crush = dominant && ratio > 1.30 && troop_ratio > 0.32 && post20_safe > 0.24;
+                    let strong_hammer = ratio > 1.40 && troop_ratio > 0.42 && post20_safe > 0.24;
                     let traitor_or_distracted = (q.is_traitor(sim.tick) || third_party > 0.25)
                         && ratio > 1.05
                         && troop_ratio > 0.36;
-                    let overflow_push = troop_ratio > 0.62 && ratio > 0.95;
+                    let overflow_push = troop_ratio > 0.56 && ratio > 0.90;
+                    let max_out_cap = if dominant { troops * 1.45 } else { troops * 0.90 };
 
-                    if (knockout || pressing_kill || strong_hammer || traitor_or_distracted || overflow_push)
-                        && my_out < troops * 0.85
-                        && (!has_dp || ratio > 1.90 || knockout || q.is_traitor(sim.tick) || third_party > 0.35)
+                    if (knockout || pressing_kill || dominant_crush || strong_hammer || traitor_or_distracted || overflow_push)
+                        && my_out < max_out_cap
+                        && (!has_dp || ratio > 1.75 || (overflow_push && ratio > 1.25) || knockout || dominant || q.is_traitor(sim.tick) || third_party > 0.30)
                     {
-                        let mut sc = ratio.ln() * 4.0 + enc * 4.5 + third_party.min(2.5) * 4.5;
+                        let mut sc = ratio.ln() * 4.2 + enc * 4.5 + third_party.min(2.5) * 4.5;
                         if q.is_traitor(sim.tick) {
                             sc += 7.0;
                         }
                         if knockout || pressing_kill {
-                            sc += 6.5;
+                            sc += 7.0;
+                        }
+                        if dominant_crush {
+                            sc += 3.0;
                         }
                         if has_dp {
-                            sc -= 2.5;
+                            sc -= 2.0;
                         }
-                        let r_idx = if knockout || ratio > 2.6 || q.is_traitor(sim.tick) {
-                            if troop_ratio > 0.44 { 3 } else { 2 } // 48% or 32%
-                        } else if troop_ratio > 0.54 {
+                        let r_idx = if (knockout || ratio > 2.5 || q.is_traitor(sim.tick)) && post48_safe > 0.24 {
+                            if troop_ratio > 0.42 { 3 } else { 2 } // 48% or 32%
+                        } else if troop_ratio > 0.48 || (dominant && ratio > 1.6) {
                             2 // 32%
                         } else {
                             1 // 20%
@@ -1198,10 +1295,40 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
                         }
                     }
                 }
-            } else if obs.mil_mask[34 + slot] && troop_ratio > 0.52 && ratio > 1.6 {
-                let sc = ratio.ln() * 2.5 + if q.player_type == PlayerType::Bot { 4.5 } else { 2.0 };
-                if best_boat.map_or(true, |(bs, _, _)| sc > bs) {
-                    best_boat = Some((sc, 34 + slot, 1)); // 20% naval raid!
+            }
+            // Coordinated Overseas Amphibious Campaign:
+            // When our continent is clear (`hostile_nbr_count == 0`), launch DECISIVE 32-48% invasions
+            // (NOT puny 20% raids!) at troop_ratio > 0.32 so beachheads stick and conquer new continents!
+            if obs.mil_mask[34 + slot] {
+                let continent_clear = hostile_nbr_count == 0;
+                let boat_ok = if continent_clear {
+                    (troop_ratio > 0.32 && ratio > 0.85) || troop_ratio > 0.46
+                } else {
+                    troop_ratio > 0.48 && ratio > 1.50
+                };
+                if boat_ok {
+                    let q_share_f = obs.entities[slot][10] as f64;
+                    let dist_f = obs.entities[slot][25] as f64;
+                    let sc = ratio.clamp(0.25, 10.0).ln() * 3.5
+                        + q_share_f * 8.0
+                        - dist_f * 3.0
+                        + if q.player_type == PlayerType::Bot { 3.5 } else { 2.5 };
+                    let r_idx = if continent_clear {
+                        if troop_ratio > 0.42 && ratio < 4.0 {
+                            3 // 48% massive amphibious hammer!
+                        } else if troop_ratio > 0.34 {
+                            2 // 32% strong reinforcing wave!
+                        } else {
+                            1 // 20%
+                        }
+                    } else if troop_ratio > 0.56 {
+                        2
+                    } else {
+                        1
+                    };
+                    if best_boat.map_or(true, |(bs, _, _)| sc > bs) {
+                        best_boat = Some((sc, 34 + slot, r_idx));
+                    }
                 }
             }
         }
@@ -1212,10 +1339,9 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
         // to 3.5%+ land by t=220 instead of getting boxed in!
         let tn_active = outgoing.get(&0).copied().unwrap_or(0.0);
         let tn_border_frac = obs.global[57];
-        let hostile_nbr_count = obs.global[97] * 6.0;
         let ticks_since_start = sim.tick.saturating_sub(sim.start_tick);
-        let tick0_burst = ticks_since_start < 16 && tn_active < 1_000.0 && hostile_nbr_count < 0.5 && total_in < 1.0;
-        let unbordered_early = ticks_since_start < 260 && hostile_nbr_count < 0.5 && total_in < 1.0;
+        let tick0_burst = ticks_since_start < 16 && tn_active < 1_000.0 && hostile_nbr_count == 0 && total_in < 1.0;
+        let unbordered_early = ticks_since_start < 260 && hostile_nbr_count == 0 && total_in < 1.0;
 
         // Compound-interest optimal TN expansion:
         // 1) Fire ONE tick-0 48% burst (exact Nation `troops / 2` parity!) to ignite perimeter O(t^2) growth.
@@ -1223,10 +1349,11 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
         //    sending crisp 20-32% follow-up waves whenever tr > 0.34 (unbordered) or tr > 0.38 (bordered).
         let tn_floor = if unbordered_early { 0.24 } else { 0.36 };
         let tn_min_stack = (troops * 0.38).max(18_000.0);
+        let tn_boat_floor = if hostile_nbr_count == 0 { 0.36 } else { 0.48 };
         let want_tn = obs.mil_mask[1]
             && (tick0_burst
                 || (!obs.tn_needs_boat && troop_ratio > tn_floor && tn_active < tn_min_stack)
-                || (obs.tn_needs_boat && troop_ratio > 0.48));
+                || (obs.tn_needs_boat && troop_ratio > tn_boat_floor));
 
         if tick0_burst && !obs.tn_needs_boat && obs.mil_mask[1] {
             mil_action = 1;
