@@ -143,6 +143,31 @@ def raw_mod(model: torch.nn.Module) -> torch.nn.Module:
     return getattr(model, "_orig_mod", model)
 
 
+def sample_masked_minp_batch(
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    temp: float,
+    min_p: float,
+    gen: torch.Generator,
+) -> torch.Tensor:
+    """Exact PyTorch replica of Rust `sample_masked_minp` (AlphaStar per-head temp + absolute min_p cutoff)."""
+    masked = logits.float().masked_fill(~mask, -1e9)
+    best_i = masked.argmax(dim=-1)
+    if temp <= 1e-4:
+        return best_i
+    keep = mask.clone()
+    if min_p > 0.0:
+        base_p = torch.softmax(masked, dim=-1)
+        best_oh = F.one_hot(best_i, num_classes=logits.shape[-1]).bool()
+        keep = mask & ((base_p >= min_p) | best_oh)
+    inv_t = 1.0 / max(temp, 0.05)
+    scaled = (logits.float() * inv_t).masked_fill(~keep, -1e9)
+    probs = torch.softmax(scaled, dim=-1)
+    # Safeguard against degenerate rows
+    probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+    return torch.multinomial(probs, num_samples=1, generator=gen).squeeze(-1)
+
+
 @torch.no_grad()
 def eval_suite_gpu(
     eval_env: front_sim_py.EvalVecEnv,
@@ -157,11 +182,20 @@ def eval_suite_gpu(
     max_ticks: int,
     decision_ticks: int,
     seed: int,
+    alphastar: bool = True,
 ) -> dict:
-    """Blazing-fast GPU-batched greedy evaluation matching Rust `select_greedy` 1:1."""
+    """Blazing-fast GPU-batched evaluation matching deployed AlphaStar sampling (or greedy argmax) 1:1."""
     rm = raw_mod(model)
     rm.eval()
     is_cond = isinstance(rm, (StrategyNetV6, StrategyNetV7))
+    gen = torch.Generator(device=device)
+    gen.manual_seed(seed * 2654435761 % (2**31 - 1))
+    mil_t = 0.65 if alphastar else 0.0
+    rat_t = 0.0
+    eco_t = 0.85 if alphastar else 0.0
+    spc_t = 0.85 if alphastar else 0.0
+    min_p = 0.025 if alphastar else 0.0
+
     obs_d, n_act = eval_env.start_suite(
         num_games=num_games,
         opponent_tier=opponent_tier,
@@ -183,17 +217,217 @@ def eval_suite_gpu(
                 ml, rl, el, sl, _ = rm(
                     o["global"], o["entities"], o["entity_valid"], o["map_grid"], compute_value=False
                 )
-        am = ml.float().masked_fill(~o["mil_mask"], -1e9).argmax(dim=-1)
+        am = sample_masked_minp_batch(ml, o["mil_mask"], mil_t, min_p, gen)
         cond_rm = compute_ratio_mask_batch(am, o["troops"], o["tn_needs_boat"])
         if is_cond:
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                 rl = rm.ratio_logits_for(ah, ee, o["entity_valid"], am, o["global"])
-        ar = rl.float().masked_fill(~cond_rm, -1e9).argmax(dim=-1)
-        ae = el.float().masked_fill(~o["econ_mask"], -1e9).argmax(dim=-1)
-        as_ = sl.float().masked_fill(~o["special_mask"], -1e9).argmax(dim=-1)
+        ar = sample_masked_minp_batch(rl, cond_rm, rat_t, min_p, gen)
+        ae = sample_masked_minp_batch(el, o["econ_mask"], eco_t, min_p, gen)
+        as_ = sample_masked_minp_batch(sl, o["special_mask"], spc_t, min_p, gen)
         acts = torch.stack([am, ar, ae, as_], dim=0).cpu().numpy()
         obs_d, n_act = eval_env.step_suite(acts[0], acts[1], acts[2], acts[3])
     return eval_env.get_metrics()
+
+
+def hybrid_opening_replay_imitation(
+    model: torch.nn.Module,
+    frozen_prev: torch.nn.Module,
+    env: front_sim_py.VecFrontEnv,
+    device: torch.device,
+    opening_batches: int,
+    steps_per_env: int,
+    max_opening_ticks: int,
+    epochs: int,
+    lr: float,
+    use_amp: bool = False,
+) -> None:
+    """Astra-recommended Hybrid Opening + Self-Replay Imitation:
+    1) Collects real-engine-verified opening/early-contact steps (`tick <= max_opening_ticks`) from `grandmaster_teacher`.
+    2) Collects mid/late-game replay steps from `frozen_prev` (AlphaStar-sampled) and distills via masked KL.
+    Injects lethal Hard/Impossible opening tempo into Titan's actor WITHOUT erasing mid/late-game macro!
+    """
+    if opening_batches <= 0:
+        return
+    print(
+        f"[Hybrid Warm-Start] collecting {opening_batches} x {steps_per_env}/env opening teacher batches "
+        f"(tick<={max_opening_ticks}) + mid/late self-replay from frozen actor...",
+        flush=True,
+    )
+    t0 = time.time()
+    op_obs_list, op_m, op_r, op_e, op_s = [], [], [], [], []
+    for _ in range(opening_batches):
+        obs_d, m, r, e, s = env.collect_opening_teacher_steps(steps_per_env, max_opening_ticks)
+        op_obs_list.append(obs_d)
+        op_m.append(np.asarray(m, dtype=np.int64))
+        op_r.append(np.asarray(r, dtype=np.int64))
+        op_e.append(np.asarray(e, dtype=np.int64))
+        op_s.append(np.asarray(s, dtype=np.int64))
+
+    op_merged = {
+        k: torch.from_numpy(np.concatenate([d[k] for d in op_obs_list], axis=0)).to(device)
+        for k in op_obs_list[0].keys()
+    }
+    tgt_m = torch.from_numpy(np.concatenate(op_m, axis=0)).to(device)
+    tgt_r = torch.from_numpy(np.concatenate(op_r, axis=0)).to(device)
+    tgt_e = torch.from_numpy(np.concatenate(op_e, axis=0)).to(device)
+    tgt_s = torch.from_numpy(np.concatenate(op_s, axis=0)).to(device)
+    n_op = tgt_m.shape[0]
+    _ = env.pop_episode_stats()
+
+    # Collect mid/late-game replay states from frozen_prev using deployed AlphaStar sampling!
+    frozen_prev.eval()
+    is_cond = isinstance(raw_mod(frozen_prev), (StrategyNetV6, StrategyNetV7))
+    rep_steps = max(256, steps_per_env * opening_batches // 2)
+    gen = torch.Generator(device=device)
+    gen.manual_seed(77777)
+    rep_g, rep_e, rep_ev, rep_mg, rep_mm, rep_rm, rep_em, rep_sm, rep_am = [], [], [], [], [], [], [], [], []
+    o_d = env.reset()
+    with torch.no_grad():
+        for _ in range(rep_steps):
+            o = obs_to_tensors(o_d, device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                if is_cond:
+                    ah, ee, ml, el, sl, _ = frozen_prev.encode_backbone(
+                        o["global"], o["entities"], o["entity_valid"], o["map_grid"], compute_value=False
+                    )
+                else:
+                    ml, rl, el, sl, _ = frozen_prev(
+                        o["global"], o["entities"], o["entity_valid"], o["map_grid"], compute_value=False
+                    )
+            am = sample_masked_minp_batch(ml, o["mil_mask"], 0.65, 0.025, gen)
+            cond_rm = compute_ratio_mask_batch(am, o["troops"], o["tn_needs_boat"])
+            if is_cond:
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    rl = frozen_prev.ratio_logits_for(ah, ee, o["entity_valid"], am, o["global"])
+            ar = sample_masked_minp_batch(rl, cond_rm, 0.0, 0.025, gen)
+            ae = sample_masked_minp_batch(el, o["econ_mask"], 0.85, 0.025, gen)
+            as_ = sample_masked_minp_batch(sl, o["special_mask"], 0.85, 0.025, gen)
+
+            # Keep mid/late-game states (progress > 0.055 -> tick > ~350) for preservation replay!
+            keep_late = o["global"][:, 45] > 0.055
+            if keep_late.any():
+                rep_g.append(o["global"][keep_late])
+                rep_e.append(o["entities"][keep_late])
+                rep_ev.append(o["entity_valid"][keep_late])
+                rep_mg.append(o["map_grid"][keep_late])
+                rep_mm.append(o["mil_mask"][keep_late])
+                rep_rm.append(cond_rm[keep_late])
+                rep_em.append(o["econ_mask"][keep_late])
+                rep_sm.append(o["special_mask"][keep_late])
+                rep_am.append(am[keep_late])
+
+            acts = torch.stack([am, ar, ae, as_], dim=0).cpu().numpy()
+            o_d, _, _, _, _ = env.step(acts[0], acts[1], acts[2], acts[3])
+    _ = env.pop_episode_stats()
+
+    has_rep = len(rep_g) > 0
+    if has_rep:
+        rg = torch.cat(rep_g, dim=0)
+        re = torch.cat(rep_e, dim=0)
+        rev = torch.cat(rep_ev, dim=0)
+        rmg = torch.cat(rep_mg, dim=0)
+        rmm = torch.cat(rep_mm, dim=0)
+        rrm = torch.cat(rep_rm, dim=0)
+        rem = torch.cat(rep_em, dim=0)
+        rsm = torch.cat(rep_sm, dim=0)
+        ram = torch.cat(rep_am, dim=0)
+        # Cap replay size to ~n_op so opening & preservation stay balanced!
+        if rg.shape[0] > n_op:
+            sel = torch.randperm(rg.shape[0], device=device)[:n_op]
+            rg, re, rev, rmg = rg[sel], re[sel], rev[sel], rmg[sel]
+            rmm, rrm, rem, rsm, ram = rmm[sel], rrm[sel], rem[sel], rsm[sel], ram[sel]
+        n_rep = rg.shape[0]
+        # Precompute frozen_prev soft logits ONCE for replay states!
+        t_ml, t_rl, t_el, t_sl = compute_cached_anchor_logits(frozen_prev, rg, re, rev, rmg, ram, use_amp)
+    else:
+        n_rep = 0
+
+    print(
+        f"  Collected {n_op:,} opening teacher steps + {n_rep:,} mid/late self-replay steps in {time.time()-t0:.1f}s",
+        flush=True,
+    )
+
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=(device.type == "cuda"))
+    batch_sz = 512
+    model.train()
+    for ep in range(1, epochs + 1):
+        perm_op = torch.randperm(n_op, device=device)
+        perm_rep = torch.randperm(n_rep, device=device) if has_rep else None
+        loss_op_acc = torch.zeros((), device=device)
+        loss_rep_acc = torch.zeros((), device=device)
+        acc_m_acc = torch.zeros((), device=device)
+        acc_r_acc = torch.zeros((), device=device)
+        cnt = 0
+        for start in range(0, n_op, batch_sz):
+            idx = perm_op[start : start + batch_sz]
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                ml, rl, el, sl, _ = model(
+                    op_merged["global"][idx].float(),
+                    op_merged["entities"][idx].float(),
+                    op_merged["entity_valid"][idx].bool(),
+                    op_merged["map_grid"][idx].float(),
+                    mil_action=tgt_m[idx],
+                    compute_value=False,
+                )
+            ml, rl, el, sl = ml.float(), rl.float(), el.float(), sl.float()
+            ml_m = ml.masked_fill(~op_merged["mil_mask"][idx].bool(), -1e9)
+            el_m = el.masked_fill(~op_merged["econ_mask"][idx].bool(), -1e9)
+            sl_m = sl.masked_fill(~op_merged["special_mask"][idx].bool(), -1e9)
+            loss_m = F.cross_entropy(ml_m, tgt_m[idx])
+            active_r = mil_uses_ratio(tgt_m[idx])
+            if active_r.any():
+                cond_rm = compute_ratio_mask_batch(
+                    tgt_m[idx][active_r],
+                    op_merged["troops"][idx][active_r].float(),
+                    op_merged["tn_needs_boat"][idx][active_r].bool(),
+                )
+                rl_m = rl[active_r].masked_fill(~cond_rm, -1e9)
+                loss_r = F.cross_entropy(rl_m, tgt_r[idx][active_r])
+                acc_r_acc += (rl_m.argmax(dim=-1) == tgt_r[idx][active_r]).float().mean()
+            else:
+                loss_r = torch.zeros((), device=device)
+            loss_e = F.cross_entropy(el_m, tgt_e[idx])
+            loss_s = F.cross_entropy(sl_m, tgt_s[idx])
+            loss_op = loss_m + 1.2 * loss_r + 0.6 * loss_e + 0.5 * loss_s
+
+            if has_rep and perm_rep is not None:
+                r_start = start % max(n_rep, 1)
+                r_idx = perm_rep[r_start : r_start + batch_sz]
+                if r_idx.numel() < 16:
+                    r_idx = perm_rep[: min(batch_sz, n_rep)]
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    sml, srl, sel_l, ssl, _ = model(
+                        rg[r_idx], re[r_idx], rev[r_idx], rmg[r_idx], mil_action=ram[r_idx], compute_value=False
+                    )
+                sml, srl, sel_l, ssl = sml.float(), srl.float(), sel_l.float(), ssl.float()
+                use_r_rep = mil_uses_ratio(ram[r_idx]).float()
+                # Forward KL(frozen_prev || student) preserves frozen_prev's full mid/late-game distribution!
+                loss_rep = (
+                    masked_kl(t_ml[r_idx].float(), sml, rmm[r_idx])
+                    + use_r_rep * masked_kl(t_rl[r_idx].float(), srl, rrm[r_idx])
+                    + masked_kl(t_el[r_idx].float(), sel_l, rem[r_idx])
+                    + masked_kl(t_sl[r_idx].float(), ssl, rsm[r_idx])
+                ).mean()
+            else:
+                loss_rep = torch.zeros((), device=device)
+
+            loss = loss_op + 0.85 * loss_rep
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+
+            loss_op_acc += loss_op.detach()
+            loss_rep_acc += loss_rep.detach()
+            acc_m_acc += (ml_m.argmax(dim=-1) == tgt_m[idx]).float().mean()
+            cnt += 1
+        print(
+            f"  HybridBC Ep {ep:02d}/{epochs} | op_loss={loss_op_acc.item()/max(cnt,1):.4f} "
+            f"rep_kl={loss_rep_acc.item()/max(cnt,1):.4f} "
+            f"| op_mil={acc_m_acc.item()/max(cnt,1)*100:.1f}% op_rat={acc_r_acc.item()/max(cnt,1)*100:.1f}%",
+            flush=True,
+        )
 
 
 def behavioral_cloning_warmstart(
@@ -365,7 +599,11 @@ def main() -> None:
     parser.add_argument("--clip-coef", type=float, default=0.18)
     parser.add_argument("--target-kl", type=float, default=0.025)
     parser.add_argument("--ent-coef", type=float, default=0.00040)
+    parser.add_argument("--mil-ent-coef", type=float, default=None, help="Per-head mil entropy coef (default: --ent-coef)")
+    parser.add_argument("--ratio-ent-coef", type=float, default=None, help="Per-head ratio entropy coef (default: --ent-coef)")
     parser.add_argument("--econ-ent-coef", type=float, default=0.00055)
+    parser.add_argument("--spc-ent-coef", type=float, default=None, help="Per-head special entropy coef (default: --ent-coef)")
+    parser.add_argument("--critic-lr", type=float, default=None, help="Critic warmup LR (default: 3e-4 for v7t, 1e-3 else)")
     parser.add_argument("--kl-coef", type=float, default=0.008)
     parser.add_argument("--fixed-kl-coef", type=float, default=0.004, help="Fixed retention KL to initial distilled/resumed policy")
     parser.add_argument("--aux-coef", type=float, default=0.15, help="Mid-game 24-step survival & land-retention aux loss coef (v7 only)")
@@ -381,6 +619,10 @@ def main() -> None:
     parser.add_argument("--bc-batches", type=int, default=10)
     parser.add_argument("--bc-steps-per-env", type=int, default=192)
     parser.add_argument("--bc-epochs", type=int, default=12)
+    parser.add_argument("--hybrid-bc-batches", type=int, default=0, help="When resuming, run targeted Opening+Replay imitation before PPO")
+    parser.add_argument("--hybrid-bc-epochs", type=int, default=6)
+    parser.add_argument("--hybrid-bc-lr", type=float, default=1.2e-4)
+    parser.add_argument("--hybrid-opening-ticks", type=int, default=450)
     parser.add_argument("--start-net", type=str, default="weights/start_net.fwai")
     parser.add_argument("--resume", type=str, default=None, help="Path to .fwai (warm-start) or .pt (full/distilled resume)")
     parser.add_argument(
@@ -532,7 +774,8 @@ def main() -> None:
         )
 
     use_fused = device.type == "cuda"
-    critic_opt = torch.optim.AdamW(critic_params, lr=8e-4 if args.arch == "v7t" else 1e-3, eps=1e-5, fused=use_fused)
+    critic_lr = args.critic_lr if args.critic_lr is not None else (3e-4 if args.arch == "v7t" else 1e-3)
+    critic_opt = torch.optim.AdamW(critic_params, lr=critic_lr, eps=1e-5, fused=use_fused)
     optimizer = torch.optim.AdamW(
         base_model.parameters(), lr=args.lr, eps=1e-5, weight_decay=1e-5, fused=use_fused
     )
@@ -561,13 +804,32 @@ def main() -> None:
             exact_c, part_c = load_fwai_warmstart(
                 base_model, rpath, reset_econ_reserve=args.warmstart_reset_econ
             )
-            anchor_model.load_state_dict(base_model.state_dict())
-            fixed_anchor_model.load_state_dict(base_model.state_dict())
             print(
                 f"  Warm-started StrategyNet from {rpath} (exact={exact_c}, expanded={part_c}, "
                 f"reset_econ_reserve={args.warmstart_reset_econ})",
                 flush=True,
             )
+            if args.hybrid_bc_batches > 0:
+                frozen_prev = copy.deepcopy(base_model).to(device).eval()
+                for p in frozen_prev.parameters():
+                    p.requires_grad_(False)
+                hybrid_opening_replay_imitation(
+                    base_model,
+                    frozen_prev,
+                    envs[0],
+                    device,
+                    opening_batches=args.hybrid_bc_batches,
+                    steps_per_env=args.bc_steps_per_env,
+                    max_opening_ticks=args.hybrid_opening_ticks,
+                    epochs=args.hybrid_bc_epochs,
+                    lr=args.hybrid_bc_lr,
+                    use_amp=use_amp,
+                )
+                del frozen_prev
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            anchor_model.load_state_dict(base_model.state_dict())
+            fixed_anchor_model.load_state_dict(base_model.state_dict())
             league_p0 = args.checkpoint_dir / "league_0.fwai"
             export_deploy(league_p0)
             add_league_all(league_p0)
@@ -725,8 +987,13 @@ def main() -> None:
             warm_mult = 0.10 + 0.90 * warm_mult
             cos_mult = 0.5 * (1.0 + float(np.cos(np.pi * min(prog, 1.0))))
             lr_now = args.lr * warm_mult * (0.15 + 0.85 * cos_mult)
-            ent_now = args.ent_coef * (0.30 + 0.70 * (1.0 - prog))
+            base_mil_ent = args.mil_ent_coef if args.mil_ent_coef is not None else args.ent_coef
+            base_rat_ent = args.ratio_ent_coef if args.ratio_ent_coef is not None else args.ent_coef
+            base_spc_ent = args.spc_ent_coef if args.spc_ent_coef is not None else args.ent_coef
+            mil_ent_now = base_mil_ent * (0.30 + 0.70 * (1.0 - prog))
+            rat_ent_now = base_rat_ent * (0.30 + 0.70 * (1.0 - prog))
             econ_ent_now = args.econ_ent_coef * (0.25 + 0.75 * (1.0 - prog))
+            spc_ent_now = base_spc_ent * (0.30 + 0.70 * (1.0 - prog))
             kl_now = args.kl_coef * (0.20 + 0.80 * (1.0 - prog))
             fixed_kl_now = args.fixed_kl_coef * (0.25 + 0.75 * (1.0 - prog))
             for pg in optimizer.param_groups:
@@ -856,8 +1123,10 @@ def main() -> None:
             pg_loss_acc = torch.zeros((), device=device)
             v_loss_acc = torch.zeros((), device=device)
             aux_loss_acc = torch.zeros((), device=device)
-            ent_acc = torch.zeros((), device=device)
+            mil_ent_acc = torch.zeros((), device=device)
+            rat_ent_acc = torch.zeros((), device=device)
             econ_ent_acc = torch.zeros((), device=device)
+            spc_ent_acc = torch.zeros((), device=device)
             approx_kl_acc = torch.zeros((), device=device)
             clip_acc = torch.zeros((), device=device)
             mb_cnt = 0
@@ -871,26 +1140,24 @@ def main() -> None:
                 optimizer.zero_grad(set_to_none=True)
                 critic_opt.zero_grad(set_to_none=True)
                 accum_step = 0
+                ep_kl_acc = torch.zeros((), device=device)
+                ep_mb_cnt = 0
                 for start in range(0, B, args.minibatch_size):
                     idx = perm[start : start + args.minibatch_size]
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                         if is_v7 and args.aux_coef > 0.0:
-                            ah, ee, ml, el, sl, v_new = base_model.encode_backbone(
+                            # Unified forward_train routes through `torch.compile(base_model)` cleanly!
+                            ml, rl, el, sl, v_new, aux_pred = model.forward_train(
                                 f_g[idx],
                                 f_e[idx],
                                 f_ev[idx],
                                 f_m[idx],
+                                f_am[idx],
                                 detach_critic_enc=in_warmup,
-                                compute_value=True,
+                                detach_aux=in_warmup,
+                                compute_ratio=(not in_warmup),
+                                compute_aux=True,
                             )
-                            rl = (
-                                None
-                                if in_warmup
-                                else base_model.ratio_logits_for(ah, ee, f_ev[idx], f_am[idx], f_g[idx])
-                            )
-                            # Warm up v7_aux_head on detached actor_h during critic_warmup so ZERO random-head
-                            # gradient shock ever hits the freshly distilled Transformer/Actor at Upd 6!
-                            aux_pred = base_model.aux_logits(ah.detach() if in_warmup else ah)
                         else:
                             ml, rl, el, sl, v_new = model(
                                 f_g[idx], f_e[idx], f_ev[idx], f_m[idx],
@@ -939,19 +1206,23 @@ def main() -> None:
                         + ds.log_prob(f_as[idx])
                     )
                     econ_active = (f_em[idx].sum(dim=-1) > 1).float()
+                    mil_ent = dm.entropy().mean()
+                    rat_ent = (use_r * dr.entropy()).sum() / use_r.sum().clamp(min=1.0)
                     econ_ent = (de.entropy() * econ_active).mean()
                     econ_ent_active_log = (de.entropy() * econ_active).sum() / econ_active.sum().clamp(min=1.0)
-                    other_ent = (dm.entropy() + use_r * dr.entropy() + ds.entropy()).mean()
+                    spc_ent = ds.entropy().mean()
 
                     log_ratio = new_lp - f_old_lp[idx]
                     ratio = log_ratio.exp()
                     with torch.no_grad():
                         approx_kl_t = ((ratio - 1.0) - log_ratio).mean()
                         clip_frac_t = ((ratio - 1.0).abs() > args.clip_coef).float().mean()
+                        ep_kl_acc += approx_kl_t
+                        ep_mb_cnt += 1
 
-                    # Check KL early-stop every 4 minibatches to avoid per-step GPU->CPU sync!
-                    if args.target_kl > 0.0 and mb_cnt >= 4 and (mb_cnt % 4 == 0):
-                        if float(approx_kl_t.item()) > args.target_kl * 1.5:
+                    # Check running-average epoch KL every 4 optimizer steps (prevents noisy single-batch false trips!)
+                    if args.target_kl > 0.0 and ep_mb_cnt >= max(4, grad_accum * 2) and (ep_mb_cnt % max(4, grad_accum) == 0):
+                        if float((ep_kl_acc / ep_mb_cnt).item()) > args.target_kl * 1.5:
                             early_stopped = True
                             break
 
@@ -985,8 +1256,10 @@ def main() -> None:
                         pg_loss
                         + args.vf_coef * v_loss
                         + args.aux_coef * aux_loss
-                        - ent_now * other_ent
+                        - mil_ent_now * mil_ent
+                        - rat_ent_now * (use_r * dr.entropy()).mean()
                         - econ_ent_now * econ_ent
+                        - spc_ent_now * spc_ent
                         + kl_now * anchor_kl
                         + fixed_kl_now * fixed_kl
                     )
@@ -1002,8 +1275,10 @@ def main() -> None:
                     pg_loss_acc += pg_loss.detach()
                     v_loss_acc += v_loss.detach()
                     aux_loss_acc += aux_loss.detach()
-                    ent_acc += other_ent.detach()
+                    mil_ent_acc += mil_ent.detach()
+                    rat_ent_acc += rat_ent.detach()
                     econ_ent_acc += econ_ent_active_log.detach()
+                    spc_ent_acc += spc_ent.detach()
                     approx_kl_acc += approx_kl_t
                     clip_acc += clip_frac_t
                     mb_cnt += 1
@@ -1033,6 +1308,7 @@ def main() -> None:
                     f"(Crd={cr_str} Frd={fr_str} Pun={pn_str} GH={gh_str} Exp={ex_str} Buf={bf_str} Lge={lg_str}) "
                     f"| pl={roll_pl:.2f} EV={explained_var:+.2f} vf={v_loss_acc.item()/denom_mb:.4f} "
                     f"aux={aux_loss_acc.item()/denom_mb:.3f} kl={approx_kl_acc.item()/denom_mb:.4f} "
+                    f"H(m={mil_ent_acc.item()/denom_mb:.2f} r={rat_ent_acc.item()/denom_mb:.2f} e={econ_ent_acc.item()/denom_mb:.2f} s={spc_ent_acc.item()/denom_mb:.2f}) "
                     f"| Fac={st.get('factories_built',0)/ep_n:.1f} SAM={st.get('sams_built',0)/ep_n:.1f} "
                     f"Silo={st.get('silos_built',0)/ep_n:.1f} Atm={st.get('atoms_fired',0)/ep_n:.1f} "
                     f"Hyd={st.get('hydro_fired',0)/ep_n:.1f} "
@@ -1040,33 +1316,37 @@ def main() -> None:
                     flush=True,
                 )
 
-            # --- 4. Persistent GPU-Batched 10-Suite Validation (~15-25s total!) ---
+            # --- 4. Persistent GPU-Batched 11-Suite Deployed AlphaStar Validation (+ Greedy Diagnostic!) ---
             if (update % args.eval_every == 0 or update == args.updates) and not in_warmup:
                 t_ev = time.time()
                 eg = args.eval_games
                 eg_c = eg
                 dt_eval = args.decision_ticks if args.decision_ticks > 0 else 4
 
-                eval_crowded = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 4, 1.0, 1, 18, args.max_ticks, dt_eval, 13333)
-                eval_friends = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 5, 1.0, 3, 16, args.max_ticks, dt_eval, 14444)
-                eval_punisher = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 6, 1.0, 4, 12, args.max_ticks, dt_eval, 15555)
-                eval_2p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 2, args.num_bots, args.max_ticks, dt_eval, 5555)
-                eval_4p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 4, args.num_bots, args.max_ticks, dt_eval, 7777)
-                eval_6p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 6, args.num_bots, args.max_ticks, dt_eval, 9999)
-                eval_4p_gh = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 1, 1.0, 4, args.num_bots, args.max_ticks, dt_eval, 6666)
-                eval_6p_gh = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 1, 1.0, 6, args.num_bots, args.max_ticks, dt_eval, 8888)
-                eval_6p_b15 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 3, 1.15, 6, args.num_bots, args.max_ticks, dt_eval, 11111)
-                eval_6p_b20 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 3, 1.20, 6, args.num_bots, args.max_ticks, dt_eval, 12222)
+                eval_crowded_h = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 4, 1.0, 1, 22, args.max_ticks, dt_eval, 13333, alphastar=True)
+                eval_crowded_i = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 4, 1.25, 1, 22, args.max_ticks, dt_eval, 16666, alphastar=True)
+                eval_crowded_hg = eval_suite_gpu(eval_env, base_model, device, use_amp, max(12, eg_c // 2), 4, 1.0, 1, 22, args.max_ticks, dt_eval, 13333, alphastar=False)
+                eval_friends = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 5, 1.0, 3, 20, args.max_ticks, dt_eval, 14444, alphastar=True)
+                eval_punisher = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 6, 1.0, 4, 16, args.max_ticks, dt_eval, 15555, alphastar=True)
+                eval_2p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 2, args.num_bots, args.max_ticks, dt_eval, 5555, alphastar=True)
+                eval_4p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 4, args.num_bots, args.max_ticks, dt_eval, 7777, alphastar=True)
+                eval_6p = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 2, 1.0, 6, args.num_bots, args.max_ticks, dt_eval, 9999, alphastar=True)
+                eval_4p_gh = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 1, 1.0, 4, args.num_bots, args.max_ticks, dt_eval, 6666, alphastar=True)
+                eval_6p_gh = eval_suite_gpu(eval_env, base_model, device, use_amp, eg, 1, 1.0, 6, args.num_bots, args.max_ticks, dt_eval, 8888, alphastar=True)
+                eval_6p_b15 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 3, 1.15, 6, args.num_bots, args.max_ticks, dt_eval, 11111, alphastar=True)
+                eval_6p_b20 = eval_suite_gpu(eval_env, base_model, device, use_amp, eg_c, 3, 1.20, 6, args.num_bots, args.max_ticks, dt_eval, 12222, alphastar=True)
 
                 wr2 = eval_2p["win_rate"]
                 wr4 = eval_4p["win_rate"]
                 wr6 = eval_6p["win_rate"]
                 wr4g = eval_4p_gh["win_rate"]
                 wr6g = eval_6p_gh["win_rate"]
-                wrcrd = eval_crowded["win_rate"]
+                wrcrd = eval_crowded_h["win_rate"]
+                wrcrd_i = eval_crowded_i["win_rate"]
+                wrcrd_g = eval_crowded_hg["win_rate"]
                 wrfrd = eval_friends["win_rate"]
                 wrpun = eval_punisher["win_rate"]
-                conq_crd = eval_crowded["conquest_wins"] / max(eval_crowded["games"], 1)
+                conq_crd = eval_crowded_h["conquest_wins"] / max(eval_crowded_h["games"], 1)
                 conq_6p = eval_6p["conquest_wins"] / max(eval_6p["games"], 1)
                 wrb15 = eval_6p_b15["win_rate"]
                 wrb20 = eval_6p_b20["win_rate"]
@@ -1077,21 +1357,24 @@ def main() -> None:
                 deficit_90 = float(sum(max(0.0, 0.90 - w) for w in core))
                 sel_score = (
                     mean_core
-                    - 0.45 * deficit_90
+                    - 0.40 * deficit_90
+                    + 0.25 * wrcrd
+                    + 0.30 * wrcrd_i
                     + 0.14 * wrb15
                     + 0.14 * wrb20
-                    + 0.14 * (0.5 * conq_crd + 0.5 * conq_6p)
+                    + 0.16 * (0.5 * conq_crd + 0.5 * conq_6p)
                 )
                 last_val_min_core = min_core
 
                 print(
-                    f"  [GPU-VAL {eval_rs.upper()} {time.time()-t_ev:.1f}s] "
-                    f"Crd={wrcrd*100:5.1f}%(cq={conq_crd*100:3.0f}%) Frd={wrfrd*100:5.1f}% Pun={wrpun*100:5.1f}%(t={eval_punisher['avg_agent_ticks']:.0f}) "
+                    f"  [GPU-VAL-ALPHASTAR {eval_rs.upper()} {time.time()-t_ev:.1f}s] "
+                    f"CrdH={wrcrd*100:5.1f}%(cq={conq_crd*100:3.0f}%,g={wrcrd_g*100:4.1f}%) CrdI={wrcrd_i*100:5.1f}%(pl={eval_crowded_i['avg_place']:.1f}) "
+                    f"Frd={wrfrd*100:5.1f}% Pun={wrpun*100:5.1f}%(t={eval_punisher['avg_agent_ticks']:.0f}) "
                     f"| Exp(1v1={wr2*100:5.1f}% 4p={wr4*100:5.1f}% 6p={wr6*100:5.1f}% cq={conq_6p*100:3.0f}%) "
                     f"| GH(4p={wr4g*100:5.1f}% 6p={wr6g*100:5.1f}%) "
                     f"| Buf(+15%={wrb15*100:5.1f}% +20%={wrb20*100:5.1f}%) "
-                    f"| PunEco(Fac={eval_punisher['avg_factories']:.1f} SAM={eval_punisher['avg_sams']:.1f} "
-                    f"Silo={eval_punisher['avg_silos']:.1f} Atm={eval_punisher['avg_atoms']:.1f} Hyd={eval_punisher['avg_hydro']:.1f}) "
+                    f"| CrdEco(Fac={eval_crowded_h['avg_factories']:.1f} SAM={eval_crowded_h['avg_sams']:.1f} "
+                    f"Silo={eval_crowded_h['avg_silos']:.1f} Atm={eval_crowded_h['avg_atoms']:.1f} Hyd={eval_crowded_h['avg_hydro']:.1f}) "
                     f"| minCore={min_core*100:5.1f}% sel={sel_score*100:5.1f}",
                     flush=True,
                 )
@@ -1103,6 +1386,8 @@ def main() -> None:
                     "roll_wr": roll_wr,
                     "explained_var": explained_var,
                     "val_crowded_wr": wrcrd,
+                    "val_crowded_imp_wr": wrcrd_i,
+                    "val_crowded_greedy_wr": wrcrd_g,
                     "val_friends_wr": wrfrd,
                     "val_punisher_wr": wrpun,
                     "val_punisher_alive_ticks": eval_punisher["avg_agent_ticks"],
@@ -1115,11 +1400,11 @@ def main() -> None:
                     "val_6p_gh_wr": wr6g,
                     "val_6p_b15_wr": wrb15,
                     "val_6p_b20_wr": wrb20,
-                    "val_pun_factories": eval_punisher["avg_factories"],
-                    "val_pun_sams": eval_punisher["avg_sams"],
-                    "val_pun_silos": eval_punisher["avg_silos"],
-                    "val_pun_atoms": eval_punisher["avg_atoms"],
-                    "val_pun_hydro": eval_punisher["avg_hydro"],
+                    "val_crd_factories": eval_crowded_h["avg_factories"],
+                    "val_crd_sams": eval_crowded_h["avg_sams"],
+                    "val_crd_silos": eval_crowded_h["avg_silos"],
+                    "val_crd_atoms": eval_crowded_h["avg_atoms"],
+                    "val_crd_hydro": eval_crowded_h["avg_hydro"],
                     "val_min_core": min_core,
                     "val_sel_score": sel_score,
                 }

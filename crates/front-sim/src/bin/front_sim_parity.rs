@@ -58,10 +58,14 @@ fn main() -> anyhow::Result<()> {
 
     let mut sim = GameSim::new(map.clone(), cfg);
     let p1 = sim.add_player("P1", PlayerType::Human, PlayerBuffs::default());
+    // Add a distant second player so the 300-tick trajectory does not terminate on tick 10 (sole-survivor win)!
+    let p2 = sim.add_player("P2", PlayerType::Human, PlayerBuffs::default());
 
-    // Deterministic center-ish valid land spawn
+    // Deterministic center-ish valid land spawn for P1 and distant spawn for P2
     let center_tile = map.land_tiles[map.land_tiles.len() / 2];
+    let p2_tile = map.land_tiles[map.land_tiles.len() / 10];
     sim.spawn_player_at(p1, center_tile);
+    sim.spawn_player_at(p2, p2_tile);
     sim.end_spawn_phase();
 
     let p1_initial_tiles = sim.players[p1 as usize].num_tiles_owned;

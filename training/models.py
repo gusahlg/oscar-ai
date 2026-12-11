@@ -998,6 +998,42 @@ class StrategyNetV7(nn.Module):
         rh = F.silu(self.v7_ratio_ln1(self.v7_ratio_fc1(r_in)))
         return self.v7_ratio_out(rh)
 
+    def forward_train(
+        self,
+        global_feat: torch.Tensor,
+        entities: torch.Tensor,
+        entity_valid: torch.Tensor,
+        map_grid: torch.Tensor,
+        mil_action: torch.Tensor,
+        detach_critic_enc: bool = False,
+        detach_aux: bool = False,
+        compute_ratio: bool = True,
+        compute_aux: bool = True,
+    ) -> Tuple[
+        torch.Tensor,
+        Optional[torch.Tensor],
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        Optional[torch.Tensor],
+    ]:
+        """Unified training forward so `torch.compile` accelerates v7 aux + ratio paths too!"""
+        actor_h, ent_embs, mil_logits, econ_logits, special_logits, value = self.encode_backbone(
+            global_feat,
+            entities,
+            entity_valid,
+            map_grid,
+            detach_critic_enc=detach_critic_enc,
+            compute_value=True,
+        )
+        ratio_logits = (
+            self.ratio_logits_for(actor_h, ent_embs, entity_valid, mil_action, global_feat)
+            if compute_ratio
+            else None
+        )
+        aux_pred = self.aux_logits(actor_h.detach() if detach_aux else actor_h) if compute_aux else None
+        return mil_logits, ratio_logits, econ_logits, special_logits, value, aux_pred
+
     def forward(
         self,
         global_feat: torch.Tensor,
@@ -1170,14 +1206,18 @@ def load_fwai_warmstart(
                 slices = tuple(slice(0, min(a, b)) for a, b in zip(s_t.shape, d_t.shape))
                 d_t[slices].copy_(s_t[slices])
                 partial_cnt += 1
-        if reset_econ_reserve and "econ_head.weight" in dst and "econ_head.bias" in dst:
-            w = dst["econ_head.weight"]
-            b = dst["econ_head.bias"]
-            w.mul_(0.55)
-            b.mul_(0.55)
-            for row in (8, 9, 11, 12, 13, 14):
-                if row < w.shape[0]:
-                    nn.init.normal_(w[row], mean=0.0, std=0.04)
-                    b[row].fill_(-1.5 if row == 14 else 0.0)
+        if reset_econ_reserve:
+            for head_name in ("econ_head", "v7_econ_head"):
+                wk = f"{head_name}.weight"
+                bk = f"{head_name}.bias"
+                if wk in dst and bk in dst:
+                    w = dst[wk]
+                    b = dst[bk]
+                    w.mul_(0.55)
+                    b.mul_(0.55)
+                    for row in (8, 9, 11, 12, 13, 14):
+                        if row < w.shape[0]:
+                            nn.init.normal_(w[row], mean=0.0, std=0.04)
+                            b[row].fill_(-1.5 if row == 14 else 0.0)
     model.load_state_dict(dst, strict=True)
     return exact_cnt, partial_cnt

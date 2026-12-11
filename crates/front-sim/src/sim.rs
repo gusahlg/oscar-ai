@@ -178,11 +178,16 @@ impl GameSim {
     }
 
     /// Gather circular spawn footprint around `center` (Euclidean radius 4 scaled by map linear_scale).
+    /// On coarse maps (`4 * linear_scale < 1.0`), returns a single coarse tile (`~50` virtual tiles on
+    /// Compact `max_dim=144`) instead of inflating spawn footprints 6x-30x with a 1.5-cell floor!
     pub fn get_spawn_tiles(&self, center: TileRef, require_all_valid: bool) -> Vec<TileRef> {
         if !self.map.is_valid(center) || !self.map.is_land(center) || self.owner(center) != 0 {
             return Vec::new();
         }
-        let r = (4.0 * self.map.linear_scale).max(1.5);
+        let r = 4.0 * self.map.linear_scale;
+        if r < 1.0 {
+            return vec![center];
+        }
         let r2 = r * r;
         let (cx, cy) = self.map.coords(center);
         let ir = r.ceil() as i32;
@@ -624,14 +629,11 @@ impl GameSim {
             let is_retaliation_exempt = self.config.difficulty != Difficulty::Easy
                 && self.players[attacker as usize].relation(target) <= -50.0;
             if !is_retaliation_exempt {
-                let rel_drop = match self.config.ruleset {
-                    Ruleset::FrontWars => -80.0,
-                    Ruleset::OpenFront => match self.config.difficulty {
-                        Difficulty::Easy => -60.0,
-                        Difficulty::Medium => -70.0,
-                        Difficulty::Hard => -80.0,
-                        Difficulty::Impossible => -100.0,
-                    },
+                let rel_drop = match self.config.difficulty {
+                    Difficulty::Easy => -60.0,
+                    Difficulty::Medium => -70.0,
+                    Difficulty::Hard => -80.0,
+                    Difficulty::Impossible => -100.0,
                 };
                 self.players[target as usize].update_relation(attacker, rel_drop);
             }
@@ -775,11 +777,8 @@ impl GameSim {
         {
             return false;
         }
-        // In OpenFront, launching a boat at a non-bot rejects pending alliance requests from target
-        if self.config.ruleset == Ruleset::OpenFront
-            && target != 0
-            && self.players[target as usize].player_type != PlayerType::Bot
-        {
+        // Launching a boat at a non-bot rejects pending alliance requests from target (exact @openfront/engine!)
+        if target != 0 && self.players[target as usize].player_type != PlayerType::Bot {
             self.alliance_requests
                 .retain(|r| !(r.from == target && r.to == pid));
         }
@@ -880,14 +879,8 @@ impl GameSim {
             if !self.map.is_land(tile) || self.owner(tile) != pid {
                 return false;
             }
-            if ut == UnitType::Port {
-                let valid_shore = match self.config.ruleset {
-                    Ruleset::FrontWars => self.map.is_ocean_shore(tile),
-                    Ruleset::OpenFront => self.map.is_shore(tile),
-                };
-                if !valid_shore {
-                    return false;
-                }
+            if ut == UnitType::Port && !self.map.is_shore(tile) {
+                return false;
             }
             if !self.structure_spacing_ok(tile) {
                 return false;
@@ -975,10 +968,8 @@ impl GameSim {
         }
 
         if matches!(ut, UnitType::AtomBomb | UnitType::HydrogenBomb | UnitType::MIRV) {
-            // OpenFront blocks nuke launches during spawn immunity
-            if self.config.ruleset == Ruleset::OpenFront
-                && self.tick < self.start_tick + rules::SPAWN_IMMUNITY_TICKS
-            {
+            // Exact `@openfront/engine`: block nuke launches during spawn immunity for BOTH rulesets!
+            if self.tick < self.start_tick + rules::SPAWN_IMMUNITY_TICKS {
                 return false;
             }
             // Atom/Hydro can target land or water (only reject Impassable); MIRV requires owned land!
@@ -1015,9 +1006,7 @@ impl GameSim {
             self.players[pid as usize].gold -= cost;
             self.players[pid as usize].nukes_launched += 1;
 
-            if !(self.config.ruleset == Ruleset::FrontWars && ut == UnitType::MIRV) {
-                self.structures[silo_idx].cooldown_queue.push(self.tick);
-            }
+            self.structures[silo_idx].cooldown_queue.push(self.tick);
             if ut == UnitType::MIRV {
                 self.mirvs_launched += 1;
             }
@@ -1051,36 +1040,26 @@ impl GameSim {
                         let t = self.map.tile_ref(nx as u32, ny as u32);
                         let ow = self.owner(t);
                         if ow != 0 && ow != pid && self.is_allied(pid, ow) {
-                            let w = if self.config.ruleset == Ruleset::OpenFront && d2 > inner2 {
-                                0.5 * tile_w
-                            } else {
-                                tile_w
-                            };
+                            let w = if d2 > inner2 { 0.5 * tile_w } else { tile_w };
                             *ally_blast.entry(ow).or_insert(0.0) += w;
                         }
                     }
                 }
-                let thresh = match (self.config.ruleset, ut) {
-                    (Ruleset::FrontWars, _) => 100.0,
-                    (Ruleset::OpenFront, UnitType::HydrogenBomb) => 1000.0,
-                    (Ruleset::OpenFront, _) => 150.0,
-                };
+                let thresh = if ut == UnitType::HydrogenBomb { 1000.0 } else { 150.0 };
                 let outer2_i64 = outer2.ceil() as i64;
                 let mut to_break: Vec<PlayerId> = ally_blast
                     .into_iter()
                     .filter(|&(_, score)| score > thresh)
                     .map(|(a, _)| a)
                     .collect();
-                if self.config.ruleset == Ruleset::OpenFront {
-                    for s in &self.structures {
-                        if s.alive
-                            && s.owner != pid
-                            && self.is_allied(pid, s.owner)
-                            && self.map.dist_sq(tile, s.tile) <= outer2_i64
-                            && !to_break.contains(&s.owner)
-                        {
-                            to_break.push(s.owner);
-                        }
+                for s in &self.structures {
+                    if s.alive
+                        && s.owner != pid
+                        && self.is_allied(pid, s.owner)
+                        && self.map.dist_sq(tile, s.tile) <= outer2_i64
+                        && !to_break.contains(&s.owner)
+                    {
+                        to_break.push(s.owner);
                     }
                 }
                 for al_id in to_break {
@@ -1089,16 +1068,14 @@ impl GameSim {
             }
             if target_player != 0 && target_player != pid {
                 self.players[target_player as usize].update_relation(pid, -100.0);
-                if self.config.ruleset == Ruleset::OpenFront {
-                    self.alliance_requests
-                        .retain(|r| !(r.from == target_player && r.to == pid));
-                }
+                self.alliance_requests
+                    .retain(|r| !(r.from == target_player && r.to == pid));
             }
 
             let speed_full = rules::nuke_speed_full(self.config.ruleset, ut);
             let raw_dist = (self.map.dist_sq(src_tile, tile) as f64).sqrt();
             let virtual_dist = self.map.to_virtual_dist(raw_dist);
-            let total_ticks = if ut == UnitType::MIRV && self.config.ruleset == Ruleset::OpenFront {
+            let total_ticks = if ut == UnitType::MIRV {
                 (virtual_dist / speed_full).ceil().clamp(14.0, 90.0) as u32
             } else {
                 (virtual_dist / speed_full).ceil().max(4.0) as u32
@@ -1187,17 +1164,15 @@ impl GameSim {
             if matches!(self.players[to as usize].embargoes.get(&from), Some(Some(_))) {
                 self.players[to as usize].embargoes.remove(&from);
             }
-            if self.config.ruleset == Ruleset::OpenFront {
-                self.players[from as usize].update_relation(to, 100.0);
-                self.players[to as usize].update_relation(from, 100.0);
-                // Cancel mutual in-flight nukes between newly allied players
-                for nk in &mut self.nukes {
-                    if nk.alive
-                        && ((nk.owner == from && nk.target_player == to)
-                            || (nk.owner == to && nk.target_player == from))
-                    {
-                        nk.alive = false;
-                    }
+            self.players[from as usize].update_relation(to, 100.0);
+            self.players[to as usize].update_relation(from, 100.0);
+            // Cancel mutual in-flight nukes between newly allied players
+            for nk in &mut self.nukes {
+                if nk.alive
+                    && ((nk.owner == from && nk.target_player == to)
+                        || (nk.owner == to && nk.target_player == from))
+                {
+                    nk.alive = false;
                 }
             }
             return true;
@@ -1305,9 +1280,7 @@ impl GameSim {
             if let Some(c) = self.players[old_owner as usize].units_owned.get_mut(&ut) {
                 *c = c.saturating_sub(lvl as u32);
             }
-            if new_owner == 0
-                || (self.config.ruleset == Ruleset::OpenFront && ut == UnitType::DefensePost)
-            {
+            if new_owner == 0 || ut == UnitType::DefensePost {
                 self.structures[idx].alive = false;
             } else {
                 self.structures[idx].owner = new_owner;
@@ -1421,9 +1394,7 @@ impl GameSim {
             if let Some(c) = self.players[old_owner as usize].units_owned.get_mut(&ut) {
                 *c = c.saturating_sub(lvl as u32);
             }
-            if new_owner == 0
-                || (self.config.ruleset == Ruleset::OpenFront && ut == UnitType::DefensePost)
-            {
+            if new_owner == 0 || ut == UnitType::DefensePost {
                 self.structures[idx].alive = false;
             } else {
                 self.structures[idx].owner = new_owner;
@@ -1445,7 +1416,7 @@ impl GameSim {
 
         // Iterative border-expansion sweep (matches AttackExecution.ts handleDeadDefender:
         // tiles bordering conqueror go to conqueror; tiles bordering other enemies go to them!)
-        let max_passes = if self.config.ruleset == Ruleset::FrontWars { 10 } else { 64 };
+        let max_passes = 64;
         let mut rem = self.collect_player_tiles(conquered);
         let mut nbuf = [0u32; 4];
         for _ in 0..max_passes {
@@ -1553,8 +1524,8 @@ impl GameSim {
                             self.scratch_queue.push_back(nb);
                         }
                     } else if nb_owner == 0 {
-                        // Clean unowned land is an escape; fallout counts as boundary wall in OF
-                        if !self.has_fallout(nb) || self.config.ruleset == Ruleset::FrontWars {
+                        // Clean unowned land is an escape; fallout counts as boundary wall (exact @openfront/engine!)
+                        if !self.has_fallout(nb) {
                             touches_escape = true;
                         }
                     } else if self.is_allied(pid, nb_owner) {
@@ -1677,7 +1648,8 @@ impl GameSim {
                 continue;
             }
 
-            let border_jitter = self.rng.gen_range(0..5) as f64;
+            // Scale jitter into coarse cell space so `border_size / linear_scale` adds exact `0..5` full-map tiles!
+            let border_jitter = (self.rng.gen_range(0..5) as f64) * self.map.linear_scale;
             let border_size = (self.attacks[i].border_set.len() as f64) + border_jitter;
             let tile_weight = 1.0 / self.map.area_scale;
             if self.map.area_scale >= 0.99 {
@@ -1848,14 +1820,13 @@ impl GameSim {
             let src_wcomp = self.map.adjacent_water_comp(tile);
             let player_port_levels = self.players[owner as usize].owned_count(UnitType::Port);
 
-            // Eligible destination ports (other players who canTrade, same water component in OF)
+            // Eligible destination ports (other players who canTrade, same water component — exact @openfront/engine!)
             let eligible: Vec<(u32, PlayerId, TileRef, u16)> = ready_ports
                 .iter()
                 .filter(|&&(_, _did, downer, dtile, _, _)| {
                     downer != owner
                         && self.can_trade(owner, downer)
-                        && (ruleset == Ruleset::FrontWars
-                            || self.map.adjacent_water_comp(dtile) == src_wcomp)
+                        && self.map.adjacent_water_comp(dtile) == src_wcomp
                 })
                 .map(|&(_, did, downer, dtile, dlvl, _)| (did, downer, dtile, dlvl))
                 .collect();
@@ -1888,9 +1859,7 @@ impl GameSim {
                     let mut total_w = 0.0f64;
                     for (ei, &(_, downer, dtile, dlvl)) in eligible.iter().enumerate() {
                         let md = self.map.manhattan_dist(tile, dtile);
-                        let close_bonus = if close_set.contains(&ei)
-                            && (ruleset == Ruleset::FrontWars || md >= min_close_dist)
-                        {
+                        let close_bonus = if close_set.contains(&ei) && md >= min_close_dist {
                             0.5
                         } else {
                             0.0
@@ -1990,7 +1959,7 @@ impl GameSim {
                 if d2 >= min_rail_r2 && d2 <= max_rail_r2 {
                     visited_st[si] = true;
                     bfs.push_back(stile);
-                    if ruleset == Ruleset::FrontWars || sut != UnitType::Factory {
+                    if sut != UnitType::Factory {
                         cluster_stops.push((so, sut, slvl));
                     }
                 }
@@ -2007,7 +1976,7 @@ impl GameSim {
                     if d2 >= min_rail_r2 && d2 <= max_rail_r2 {
                         visited_st[si] = true;
                         bfs.push_back(stile);
-                        if ruleset == Ruleset::FrontWars || sut != UnitType::Factory {
+                        if sut != UnitType::Factory {
                             cluster_stops.push((so, sut, slvl));
                         }
                     }
@@ -2018,25 +1987,18 @@ impl GameSim {
                 continue;
             }
 
+            // Exact `@openfront/engine` train spawn rate & saturation (identical for OpenFront & FRONTWARS_RULES=1;
+            // only `max_rail_range` differs: 80 vs 110!)
             let num_factories = self.players[owner as usize].owned_count(UnitType::Factory);
-            let spawn_rate = match ruleset {
-                Ruleset::FrontWars => (40.0 * (cluster_stops.len() as f64).sqrt()).round().min(1400.0).max(10.0) as u32,
-                Ruleset::OpenFront => {
-                    let rate_base = ((num_factories as f64 + 20.0) * 165.0) / 21.0;
-                    let boost = rules::small_economy_spawn_boost(num_factories);
-                    (rate_base / (boost * of_train_sat)).floor().max(10.0) as u32
-                }
-            };
+            let rate_base = ((num_factories as f64 + 20.0) * 165.0) / 21.0;
+            let boost = rules::small_economy_spawn_boost(num_factories);
+            let spawn_rate = (rate_base / (boost * of_train_sat)).floor().max(10.0) as u32;
 
             let mut spawned = false;
             for _ in 0..flvl {
                 if self.rng.gen_range(0..spawn_rate) == 0 {
                     spawned = true;
-                    let max_visits = if ruleset == Ruleset::OpenFront {
-                        cluster_stops.len().min(12)
-                    } else {
-                        cluster_stops.len().min(4)
-                    };
+                    let max_visits = cluster_stops.len().min(12);
                     let visits = self.rng.gen_range(1..=max_visits);
                     for v in 0..visits {
                         let pick = self.rng.gen_range(0..cluster_stops.len());
@@ -2055,7 +2017,7 @@ impl GameSim {
                         self.players[owner as usize].gold = self.players[owner as usize].gold.saturating_add(g);
                         self.players[owner as usize].total_gold_earned =
                             self.players[owner as usize].total_gold_earned.saturating_add(g);
-                        if !is_self && (ruleset == Ruleset::OpenFront || is_ally) {
+                        if !is_self {
                             let g_other = rules::train_gold(
                                 ruleset,
                                 st_ut,
@@ -2111,105 +2073,40 @@ impl GameSim {
             let sam_r2 = (sam_range * sam_range) as i64;
             let targetable_r2 = (self.map.scaled_radius(150.0).powi(2)) as i64;
 
-            if ruleset == Ruleset::FrontWars {
-                // FrontWars SAM priority: MIRVWarhead FIRST (search<=400, manhattan(sam, dst)<50),
-                // then HydrogenBomb, then AtomBomb within r=70!
-                let mirv_search_r2 = (self.map.scaled_radius(400.0).powi(2)) as i64;
-                let mirv_bulk_r = (50.0 * self.map.linear_scale).max(4.0) as u32;
-
-                let mut best_nuke: Option<(i32, usize)> = None;
-                for (n_idx, nk) in self.nukes.iter().enumerate() {
-                    if !nk.alive || nk.targeted_by_sam {
-                        continue;
-                    }
-                    if nk.owner == sam_owner || self.is_allied(sam_owner, nk.owner) {
-                        continue;
-                    }
-                    if nk.unit_type == UnitType::MIRV {
-                        continue;
-                    }
-                    if nk.unit_type == UnitType::MIRVWarhead {
-                        if self.map.dist_sq(sam_tile, nk.current_tile) <= mirv_search_r2
-                            && self.map.manhattan_dist(sam_tile, nk.dst_tile) < mirv_bulk_r
-                        {
-                            let prio = 10; // Highest priority in FrontWars!
-                            if best_nuke.map_or(true, |(bp, _)| prio > bp) {
-                                best_nuke = Some((prio, n_idx));
-                            }
-                        }
-                    } else if nk.wait_ticks == 0 {
-                        let in_target_win = self.map.dist_sq(nk.current_tile, nk.dst_tile) <= targetable_r2
-                            || self.map.dist_sq(nk.current_tile, nk.src_tile) <= targetable_r2;
-                        let in_range = self.map.dist_sq(sam_tile, nk.dst_tile) <= sam_r2
-                            || self.map.dist_sq(sam_tile, nk.current_tile) <= sam_r2;
-                        if in_target_win && in_range {
-                            let prio = if nk.unit_type == UnitType::HydrogenBomb { 3 } else { 2 };
-                            if best_nuke.map_or(true, |(bp, _)| prio > bp) {
-                                best_nuke = Some((prio, n_idx));
-                            }
-                        }
-                    }
+            // Unified `@openfront/engine` multi-shot SAM targeting (uses exact `sam_cooldown` 75/90
+            // and `dynamic_sam_range_full` 70/level-scaling for FrontWars vs OpenFront!)
+            let mut candidates: Vec<(f64, usize)> = Vec::new();
+            for (n_idx, nk) in self.nukes.iter().enumerate() {
+                if !nk.alive || nk.targeted_by_sam || nk.unit_type == UnitType::MIRV {
+                    continue;
                 }
-
-                if let Some((_, n_idx)) = best_nuke {
-                    self.structures[s_idx].cooldown_queue.push(tick_now);
-                    let nk_type = self.nukes[n_idx].unit_type;
-                    let hit_chance = rules::sam_hit_chance(ruleset, nk_type);
-                    let hit = hit_chance >= 1.0 || self.rng.gen::<f64>() < hit_chance;
-                    // CRITICAL fix: only mark targeted_by_sam on HIT so other SAMs can still intercept on miss!
-                    if hit {
-                        self.nukes[n_idx].targeted_by_sam = true;
-                        if nk_type == UnitType::MIRVWarhead {
-                            for nk in &mut self.nukes {
-                                if nk.alive
-                                    && nk.unit_type == UnitType::MIRVWarhead
-                                    && nk.owner != sam_owner
-                                    && self.map.manhattan_dist(sam_tile, nk.dst_tile) < mirv_bulk_r
-                                {
-                                    nk.alive = false;
-                                }
-                            }
-                        } else {
-                            self.nukes[n_idx].alive = false;
-                        }
-                    }
+                if nk.owner == sam_owner || self.is_allied(sam_owner, nk.owner) {
+                    continue;
                 }
-            } else {
-                // OpenFront SAM: fires up to `avail_shots` distinct targets in the same tick,
-                // includes wait_ticks > 0 warheads, uses exact upstream score formula!
-                let mut candidates: Vec<(f64, usize)> = Vec::new();
-                for (n_idx, nk) in self.nukes.iter().enumerate() {
-                    if !nk.alive || nk.targeted_by_sam || nk.unit_type == UnitType::MIRV {
-                        continue;
-                    }
-                    if nk.owner == sam_owner || self.is_allied(sam_owner, nk.owner) {
-                        continue;
-                    }
-                    let in_target_win = nk.unit_type == UnitType::MIRVWarhead
-                        || self.map.dist_sq(nk.current_tile, nk.dst_tile) <= targetable_r2
-                        || self.map.dist_sq(nk.current_tile, nk.src_tile) <= targetable_r2;
-                    let d2_cur = self.map.dist_sq(sam_tile, nk.current_tile);
-                    let d2_dst = self.map.dist_sq(sam_tile, nk.dst_tile);
-                    if in_target_win && (d2_cur <= sam_r2 || d2_dst <= sam_r2) {
-                        let type_bonus = if nk.unit_type == UnitType::HydrogenBomb {
-                            70_001.0
-                        } else {
-                            0.0
-                        };
-                        let dist_v = self.map.to_virtual_dist((d2_cur.min(d2_dst) as f64).sqrt());
-                        let eta = nk.total_ticks.saturating_sub(nk.elapsed_ticks) as f64 + nk.wait_ticks as f64;
-                        let score = type_bonus
-                            + (200_000.0 - 1000.0 * dist_v).max(0.0)
-                            + (10_000.0 - 100.0 * eta).max(0.0);
-                        candidates.push((score, n_idx));
-                    }
+                let in_target_win = nk.unit_type == UnitType::MIRVWarhead
+                    || self.map.dist_sq(nk.current_tile, nk.dst_tile) <= targetable_r2
+                    || self.map.dist_sq(nk.current_tile, nk.src_tile) <= targetable_r2;
+                let d2_cur = self.map.dist_sq(sam_tile, nk.current_tile);
+                let d2_dst = self.map.dist_sq(sam_tile, nk.dst_tile);
+                if in_target_win && (d2_cur <= sam_r2 || d2_dst <= sam_r2) {
+                    let type_bonus = if nk.unit_type == UnitType::HydrogenBomb {
+                        70_001.0
+                    } else {
+                        0.0
+                    };
+                    let dist_v = self.map.to_virtual_dist((d2_cur.min(d2_dst) as f64).sqrt());
+                    let eta = nk.total_ticks.saturating_sub(nk.elapsed_ticks) as f64 + nk.wait_ticks as f64;
+                    let score = type_bonus
+                        + (200_000.0 - 1000.0 * dist_v).max(0.0)
+                        + (10_000.0 - 100.0 * eta).max(0.0);
+                    candidates.push((score, n_idx));
                 }
-                candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-                for &(_, n_idx) in candidates.iter().take(avail_shots) {
-                    self.structures[s_idx].cooldown_queue.push(tick_now);
-                    self.nukes[n_idx].targeted_by_sam = true;
-                    self.nukes[n_idx].alive = false;
-                }
+            }
+            candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for &(_, n_idx) in candidates.iter().take(avail_shots) {
+                self.structures[s_idx].cooldown_queue.push(tick_now);
+                self.nukes[n_idx].targeted_by_sam = true;
+                self.nukes[n_idx].alive = false;
             }
         }
     }
@@ -2245,8 +2142,7 @@ impl GameSim {
             }
             let cur_owner = self.owner(dst);
             if cur_owner == owner {
-                let malus = if self.config.ruleset == Ruleset::OpenFront { 0.25 } else { 0.0 };
-                let refund = (troops as f64) * (1.0 - malus);
+                let refund = (troops as f64) * 0.75;
                 self.players[owner as usize].troops += refund;
             } else if cur_owner != 0 && self.is_allied(owner, cur_owner) {
                 self.players[owner as usize].troops += troops as f64;
@@ -2358,7 +2254,6 @@ impl GameSim {
 
     fn tick_warships(&mut self) {
         let tick_now = self.tick;
-        let ruleset = self.config.ruleset;
         let target_r2 = (self.map.scaled_radius(130.0).powi(2)) as i64;
         let patrol_r2 = (self.map.scaled_radius(100.0).powi(2)) as i64;
         let heal_r2 = (self.map.scaled_radius(150.0).powi(2)) as i64;
@@ -2383,24 +2278,22 @@ impl GameSim {
             let wtile = self.warships[i].tile;
             let vet = self.warships[i].veterancy;
 
-            // OpenFront auto-retreat to nearest Port when HP < 75% (unless manually overridden)
-            if ruleset == Ruleset::OpenFront {
-                let hp_thresh = (self.warships[i].max_health * 75) / 100;
-                if self.warships[i].health < hp_thresh && tick_now >= self.warships[i].manual_override_until {
-                    if self.warships[i].retreating_to_port.is_none() {
-                        let wcomp = self.map.water_comp[wtile as usize];
-                        let nearest = port_info
-                            .iter()
-                            .filter(|(_, &(po, pt, _))| {
-                                po == owner && (wcomp == 0 || self.map.adjacent_water_comp(pt) == wcomp)
-                            })
-                            .min_by_key(|(_, &(_, pt, _))| self.map.dist_sq(wtile, pt))
-                            .map(|(&pid, _)| pid);
-                        self.warships[i].retreating_to_port = nearest;
-                    }
-                } else if self.warships[i].health >= self.warships[i].max_health {
-                    self.warships[i].retreating_to_port = None;
+            // Exact `@openfront/engine` auto-retreat to nearest Port when HP < 75% (unless manually overridden)
+            let hp_thresh = (self.warships[i].max_health * 75) / 100;
+            if self.warships[i].health < hp_thresh && tick_now >= self.warships[i].manual_override_until {
+                if self.warships[i].retreating_to_port.is_none() {
+                    let wcomp = self.map.water_comp[wtile as usize];
+                    let nearest = port_info
+                        .iter()
+                        .filter(|(_, &(po, pt, _))| {
+                            po == owner && (wcomp == 0 || self.map.adjacent_water_comp(pt) == wcomp)
+                        })
+                        .min_by_key(|(_, &(_, pt, _))| self.map.dist_sq(wtile, pt))
+                        .map(|(&pid, _)| pid);
+                    self.warships[i].retreating_to_port = nearest;
                 }
+            } else if self.warships[i].health >= self.warships[i].max_health {
+                self.warships[i].retreating_to_port = None;
             }
 
             let move_target = if let Some(pid) = self.warships[i].retreating_to_port {
@@ -2450,12 +2343,9 @@ impl GameSim {
             };
 
             if !is_docked && self.warships[i].health < self.warships[i].max_health {
-                let can_heal = match ruleset {
-                    Ruleset::FrontWars => self.players[owner as usize].owned_count(UnitType::Port) > 0,
-                    Ruleset::OpenFront => port_info
-                        .values()
-                        .any(|&(po, pt, _)| po == owner && self.map.dist_sq(pt, self.warships[i].tile) <= heal_r2),
-                };
+                let can_heal = port_info
+                    .values()
+                    .any(|&(po, pt, _)| po == owner && self.map.dist_sq(pt, self.warships[i].tile) <= heal_r2);
                 if can_heal {
                     self.warships[i].health = (self.warships[i].health + 1).min(self.warships[i].max_health);
                 }
@@ -2479,7 +2369,7 @@ impl GameSim {
                     if b_alive
                         && b_owner != owner
                         && !self.is_allied(owner, b_owner)
-                        && (ruleset == Ruleset::FrontWars || self.can_attack_player(owner, b_owner))
+                        && self.can_attack_player(owner, b_owner)
                         && self.map.dist_sq(cur_w_tile, b_tile) <= target_r2
                     {
                         self.boats[b_idx].alive = false;
@@ -2488,7 +2378,7 @@ impl GameSim {
                     }
                 }
                 if killed_boat {
-                    if ruleset == Ruleset::OpenFront && self.warships[i].veterancy < 3 {
+                    if self.warships[i].veterancy < 3 {
                         self.warships[i].vet_points += 25;
                         if self.warships[i].vet_points >= 250 {
                             self.warships[i].vet_points -= 250;
@@ -2507,13 +2397,10 @@ impl GameSim {
                         continue;
                     }
                     let o2 = self.warships[j].owner;
-                    if o2 == owner || self.is_allied(owner, o2) {
+                    if o2 == owner || self.is_allied(owner, o2) || !self.can_attack_player(owner, o2) {
                         continue;
                     }
-                    if ruleset == Ruleset::OpenFront && !self.can_attack_player(owner, o2) {
-                        continue;
-                    }
-                    // Docked ships in OpenFront are untargetable
+                    // Docked ships are untargetable
                     if let Some(pid2) = self.warships[j].retreating_to_port {
                         if let Some(&(_, pt2, _)) = port_info.get(&pid2) {
                             if self.map.dist_sq(self.warships[j].tile, pt2) <= dock_r2 {
@@ -2531,9 +2418,7 @@ impl GameSim {
                     self.warships[i].last_fire_tick = tick_now;
                     let roll = self.rng.gen_range(1..=5);
                     let mut dmg = (roll - 1) * 25 + 200;
-                    if ruleset == Ruleset::OpenFront {
-                        dmg = (dmg * (100 + (vet as i32) * 20)) / 100;
-                    }
+                    dmg = (dmg * (100 + (vet as i32) * 20)) / 100;
                     self.warships[j].health -= dmg;
                     if self.warships[j].health <= 0 {
                         self.warships[j].alive = false;
@@ -2541,7 +2426,7 @@ impl GameSim {
                         if let Some(c) = self.players[dead_owner as usize].units_owned.get_mut(&UnitType::Warship) {
                             *c = c.saturating_sub(1);
                         }
-                        if ruleset == Ruleset::OpenFront && self.warships[i].veterancy < 3 {
+                        if self.warships[i].veterancy < 3 {
                             self.warships[i].veterancy += 1;
                             self.warships[i].vet_points = 0;
                             self.warships[i].max_health = 1000 + (self.warships[i].veterancy as i32) * 200;
@@ -2596,7 +2481,7 @@ impl GameSim {
                         }
                     }
                 }
-                if captured_trade && ruleset == Ruleset::OpenFront && self.warships[i].veterancy < 3 {
+                if captured_trade && self.warships[i].veterancy < 3 {
                     self.warships[i].vet_points += 10;
                     if self.warships[i].vet_points >= 250 {
                         self.warships[i].vet_points -= 250;
@@ -2990,36 +2875,24 @@ impl GameSim {
         out
     }
 
-    /// Sample owned shore tiles suitable for building a Port.
+    /// Sample owned shore tiles suitable for building a Port (exact `@openfront/engine`: any shore tile!).
     pub fn sample_owned_shore_tiles(&self, pid: PlayerId, max_samples: usize) -> Vec<TileRef> {
         let mut out = Vec::with_capacity(max_samples);
         let step = (self.map.shore_tiles.len() / (max_samples * 4).max(1)).max(1);
         for &sh in self.map.shore_tiles.iter().step_by(step) {
             if self.owner(sh) == pid {
-                let ok = match self.config.ruleset {
-                    Ruleset::FrontWars => self.map.is_ocean_shore(sh),
-                    Ruleset::OpenFront => true,
-                };
-                if ok {
-                    out.push(sh);
-                    if out.len() >= max_samples {
-                        break;
-                    }
+                out.push(sh);
+                if out.len() >= max_samples {
+                    break;
                 }
             }
         }
         if out.is_empty() {
             for &sh in &self.map.shore_tiles {
                 if self.owner(sh) == pid {
-                    let ok = match self.config.ruleset {
-                        Ruleset::FrontWars => self.map.is_ocean_shore(sh),
-                        Ruleset::OpenFront => true,
-                    };
-                    if ok {
-                        out.push(sh);
-                        if out.len() >= max_samples {
-                            break;
-                        }
+                    out.push(sh);
+                    if out.len() >= max_samples {
+                        break;
                     }
                 }
             }

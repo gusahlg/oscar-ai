@@ -98,6 +98,10 @@ async function main() {
   assertClose("troops(t=100)", rustOutOpenFront.p1_troops_t100, tsTroops100, 1e-3, 5);
   assertClose("troops(t=200)", rustOutOpenFront.p1_troops_t200, tsTroops, 1e-3, 10);
   assertClose("gold(t=200)", rustOutOpenFront.p1_gold_t200, tsGold, 0, 0);
+  if (rustOutOpenFront.p1_tiles_after_tn_expand <= rustOutOpenFront.p1_initial_tiles) {
+    throw new Error(`PARITY FAIL [TN expand]: tiles did not grow (${rustOutOpenFront.p1_tiles_after_tn_expand} <= ${rustOutOpenFront.p1_initial_tiles})`);
+  }
+  console.log(`  [OK] TN expand (100 ticks): ${rustOutOpenFront.p1_initial_tiles} -> ${rustOutOpenFront.p1_tiles_after_tn_expand} tiles`);
 
   // Verify SAM ranges (levels 1..5)
   for (let lvl = 1; lvl <= 5; lvl++) {
@@ -124,6 +128,8 @@ async function main() {
   assertClose("OF attackLogic(Plains).attackerTroopLoss", rustOutOpenFront.attack_logic_plains_pvp[0], tsPlains.attackerTroopLoss, 1e-4, 1e-4);
   assertClose("OF attackLogic(Plains).defenderTroopLoss", rustOutOpenFront.attack_logic_plains_pvp[1], tsPlains.defenderTroopLoss, 1e-6, 1e-6);
   assertClose("OF attackLogic(Plains).tickFraction", rustOutOpenFront.attack_logic_plains_pvp[2], tsPlains.tickFraction, 1e-4, 1e-6);
+  assertClose("FW(FRONTWARS_RULES=1) attackLogic(Plains).attackerTroopLoss", rustOutFrontWars.attack_logic_plains_pvp[0], tsPlains.attackerTroopLoss, 1e-4, 1e-4);
+  assertClose("FW(FRONTWARS_RULES=1) attackLogic(Plains).tickFraction", rustOutFrontWars.attack_logic_plains_pvp[2], tsPlains.tickFraction, 1e-4, 1e-6);
 
   const tsMtnDp = cfg.attackLogic({
     terrain: TerrainType.Mountain,
@@ -172,8 +178,9 @@ async function main() {
   for (let i = 0; i < satInputs.length; i++) {
     assertClose(`OF trainSaturation(${satInputs[i]})`, rustOutOpenFront.train_saturation_samples[i], cfg.trainSaturation(satInputs[i]), 1e-6, 1e-6);
   }
-  assertClose("FW trainGold(City lvl=3, self)", rustOutFrontWars.train_gold_city_lvl3_self, 25_000 * 4, 0, 0);
-  assertClose("FW trainGold(Factory lvl=3, self - flat!)", rustOutFrontWars.train_gold_factory_lvl3_self, 25_000, 0, 0);
+  // Both OpenFront & FRONTWARS_RULES=1 on @openfront/engine share identical trainGold (10k self)
+  assertClose("FW(FRONTWARS_RULES=1) trainGold(City lvl=3, self)", rustOutFrontWars.train_gold_city_lvl3_self, 10_000, 0, 0);
+  assertClose("FW(FRONTWARS_RULES=1) trainGold(Factory lvl=3, self)", rustOutFrontWars.train_gold_factory_lvl3_self, 10_000, 0, 0);
   assertClose("OF trainGold(City lvl=3, self)", rustOutOpenFront.train_gold_city_lvl3_self, 10_000, 0, 0);
 
   // Iterative exponential nuke troop decay (losing 20% of tiles -> 0.8^5 = 0.32768 remaining!)

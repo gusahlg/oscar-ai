@@ -1,10 +1,10 @@
 use front_ai_core::{
     execute_strategy_decision_with_state, extract_start_features_from_sim,
     extract_strategy_obs_with_state, grandmaster_teacher_decision, heuristic_score_candidates,
-    AgentRuntimeState, FrontAiAgent, StartLocationNet, StrategyDecision, StrategyNet, StrategyObs,
-    ENTITY_DIM, GLOBAL_DIM, MAP_CH, MAP_GRID, MAX_ENTITIES, NUM_ECON_ACTIONS, NUM_MIL_ACTIONS,
-    NUM_RATIO_ACTIONS, NUM_SPECIAL_ACTIONS, START_CANDIDATES, START_GRID, START_LOCAL_DIM,
-    START_MAP_CH,
+    AgentRuntimeState, FrontAiAgent, SamplingConfig, StartLocationNet, StrategyDecision,
+    StrategyNet, StrategyObs, ENTITY_DIM, GLOBAL_DIM, MAP_CH, MAP_GRID, MAX_ENTITIES,
+    NUM_ECON_ACTIONS, NUM_MIL_ACTIONS, NUM_RATIO_ACTIONS, NUM_SPECIAL_ACTIONS, START_CANDIDATES,
+    START_GRID, START_LOCAL_DIM, START_MAP_CH,
 };
 use front_sim::{
     Difficulty, GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType, Ruleset,
@@ -45,16 +45,6 @@ fn parse_ruleset(s: &str) -> Ruleset {
     } else {
         Ruleset::FrontWars
     }
-}
-
-fn load_map_pool(
-    map_dirs: &[String],
-    variant: &str,
-    max_dim: Option<u32>,
-    include_proc: usize,
-    seed: u64,
-) -> PyResult<Vec<Arc<GameMap>>> {
-    load_map_pool_scaled(map_dirs, variant, max_dim, include_proc, false, seed)
 }
 
 fn load_map_pool_scaled(
@@ -100,8 +90,11 @@ fn load_map_pool_scaled(
 }
 
 /// Bounded potential function Φ(s) ∈ [0, 1] for Ng et al. potential-based reward shaping `γΦ(s') - Φ(s)`.
-/// Blends territory progress, LOCAL bordering-neighbor readiness (so dropping below bordering threat hurts
-/// immediately!), global troop strength, and Factory/SAM/Silo economic compounding!
+/// - Smooth concave land curve (`0.5*x + 0.5*smoothed_sqrt(x)`) gives 2.3x stronger early-snowball signal
+///   from 0.1%->4% land on crowded Hard/Impossible maps without gradient explosion near zero.
+/// - Counts active Terra Nullius expansion troops (`eff_troops = p.troops + active_tn`) so tick-0 opening
+///   TN bursts NEVER incur an artificial troop-drop penalty while suicidal PvP over-commits still hurt immediately!
+/// - Excludes allied players from `max_enemy_troops` and weights Factory/SAM/Silo economic compounding.
 fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
     let p = &sim.players[pid as usize];
     if !p.alive {
@@ -109,18 +102,31 @@ fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
     }
     let non_fallout = sim.non_fallout_land().max(1) as f64;
     let win_frac = (sim.config.win_threshold_tenths as f64) / 1000.0;
-    let land_prog = ((p.num_tiles_owned as f64) / non_fallout / win_frac).clamp(0.0, 1.0);
+    let land_lin = ((p.num_tiles_owned as f64) / non_fallout / win_frac).clamp(0.0, 1.0);
+    const EPS: f64 = 0.001;
+    let sqrt_eps = EPS.sqrt();
+    let land_sqrt = ((land_lin + EPS).sqrt() - sqrt_eps) / ((1.0 + EPS).sqrt() - sqrt_eps);
+    let land_prog = 0.50 * land_lin + 0.50 * land_sqrt;
+
+    let active_tn_troops: f64 = sim
+        .attacks
+        .iter()
+        .filter(|a| a.active && a.attacker == pid && a.target == 0 && !a.retreating)
+        .map(|a| a.troops)
+        .sum();
+    let eff_troops = p.troops + active_tn_troops;
 
     let max_enemy_troops = sim
         .players
         .iter()
         .skip(1)
-        .filter(|q| q.alive && q.id != pid && q.player_type != PlayerType::Bot)
+        .filter(|q| q.alive && q.id != pid && q.player_type != PlayerType::Bot && !sim.is_allied(pid, q.id))
         .map(|q| q.troops)
         .fold(1.0f64, f64::max);
-    let global_troop_share = (p.troops / (p.troops + max_enemy_troops)).clamp(0.0, 1.0);
+    let global_troop_share = (eff_troops / (eff_troops + max_enemy_troops)).clamp(0.0, 1.0);
 
-    // Local bordering-neighbor readiness against top-2 hostile bordering rivals (anti-suicide reserve signal!)
+    // Local bordering-neighbor readiness against top-2 hostile bordering rivals (uses home `p.troops` when bordered
+    // so over-committing PvP next to hostile neighbors hurts immediately, and `eff_troops` when unbordered!)
     let nbrs = sim.border_neighbors(pid);
     let mut b_max1 = 0.0f64;
     let mut b_max2 = 0.0f64;
@@ -140,12 +146,12 @@ fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
             b_max2 = qt;
         }
     }
-    let local_threat = if b_max1 > 0.0 {
-        b_max1 + b_max2
+    let local_readiness = if b_max1 > 0.0 {
+        let local_threat = b_max1 + b_max2;
+        (p.troops / (p.troops + local_threat)).clamp(0.0, 1.0)
     } else {
-        max_enemy_troops
+        (eff_troops / (eff_troops + max_enemy_troops)).clamp(0.0, 1.0)
     };
-    let local_readiness = (p.troops / (p.troops + local_threat)).clamp(0.0, 1.0);
     let troop_pot = 0.60 * local_readiness + 0.40 * global_troop_share;
 
     // Economic & nuclear-defense scaling (rewards Factories, SAM umbrellas, and Silos!)
@@ -156,7 +162,7 @@ fn compute_potential(sim: &GameSim, pid: PlayerId) -> f32 {
         + (p.owned_count(UnitType::MissileSilo).min(5) as f64) * 2.5;
     let econ_prog = (my_econ / 75.0).clamp(0.0, 1.0);
 
-    (0.54 * land_prog + 0.26 * troop_pot + 0.20 * econ_prog) as f32
+    (0.56 * land_prog + 0.24 * troop_pot + 0.20 * econ_prog) as f32
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -407,7 +413,7 @@ impl SingleEnv {
                             && (self.sim.tick + *offset) % *cadence == 0
                         {
                             let o = extract_strategy_obs_with_state(&self.sim, pid, state);
-                            let d = net.select_greedy(&o);
+                            let d = net.select_with_config(&o, SamplingConfig::alphastar(), &mut self.rng);
                             execute_strategy_decision_with_state(&mut self.sim, pid, &o, d, state);
                         }
                     }
@@ -485,6 +491,18 @@ impl SingleEnv {
                 } else {
                     reward += 1.00;
                 }
+            } else if matches!(
+                self.lobby_family,
+                LobbyFamily::CrowdedNations
+                    | LobbyFamily::FriendsAndNations
+                    | LobbyFamily::PunisherFriends
+            ) && self.initial_humans > 1
+            {
+                // Small bounded placement signal (<= +0.10 vs +1.5..+3.4 win) so Hard/Impossible climbs
+                // from rank #25 to top-3 still get clean advantage gradient without outweighing winning!
+                let denom = (self.initial_humans.saturating_sub(1)).max(1) as f32;
+                let rank_frac = (1.0 - ((place.saturating_sub(1) as f32) / denom)).clamp(0.0, 1.0);
+                reward += 0.10 * rank_frac;
             }
 
             // Record episode telemetry before reset
@@ -768,16 +786,30 @@ fn build_episode(
     ) {
         let is_friends = lobby_family == LobbyFamily::FriendsAndNations;
         let is_punisher = lobby_family == LobbyFamily::PunisherFriends;
+        let manifest_n = map.nations.len();
+        // Match real `@openfront/engine` Singleplayer (`nationPickForGame` = ALL manifest Nations:
+        // Pangaea=29, World=70, Europe=52, Africa=72!) in eval and 75% of training, plus 25% public-Compact
+        // subset lobbies (~1/3 manifest, shuffled!) so Titan dominates BOTH Singleplayer & multiplayer lobbies!
         let num_nations = if !randomize_buff {
             if is_punisher {
-                18usize.min(map.nations.len().max(14))
+                manifest_n.clamp(16, 32)
             } else {
-                24usize.min(map.nations.len().max(18))
+                manifest_n.max(18).min(76)
             }
         } else if is_punisher {
-            rng.gen_range(12..=22)
-        } else if is_friends {
-            rng.gen_range(16..=28)
+            if manifest_n > 0 {
+                let lo = (manifest_n / 3).clamp(12, 24);
+                let hi = manifest_n.clamp(lo, 40);
+                rng.gen_range(lo..=hi)
+            } else {
+                rng.gen_range(14..=24)
+            }
+        } else if manifest_n > 0 && rng.gen_bool(0.75) {
+            manifest_n.min(76)
+        } else if manifest_n > 0 {
+            let lo = (manifest_n / 4).clamp(10, 22);
+            let hi = (manifest_n / 2).clamp(lo, 36);
+            rng.gen_range(lo..=hi)
         } else {
             rng.gen_range(18..=32)
         };
@@ -798,22 +830,31 @@ fn build_episode(
         };
         let crowded_bots = if !randomize_buff {
             if is_punisher {
-                num_bots.max(12)
-            } else {
                 num_bots.max(16)
+            } else {
+                num_bots.max(22)
             }
         } else if is_punisher {
-            rng.gen_range(10..=16)
+            rng.gen_range(14..=22)
         } else if is_friends {
-            rng.gen_range(12..=18)
+            rng.gen_range(16..=25)
         } else {
-            rng.gen_range(14..=24)
+            rng.gen_range(18..=28)
         };
+
+        // Shuffle manifest nation indices when picking a subset so every geographic region is represented fairly!
+        let mut nation_order: Vec<usize> = (0..manifest_n).collect();
+        if num_nations < manifest_n {
+            for i in (1..nation_order.len()).rev() {
+                let j = rng.gen_range(0..=i);
+                nation_order.swap(i, j);
+            }
+        }
 
         let mut nation_spawn_coords: Vec<(PlayerId, Option<u32>)> = Vec::new();
         for i in 0..num_nations {
-            let (n_name, coord_tile, strength) = if i < map.nations.len() {
-                let mn = &map.nations[i];
+            let (n_name, coord_tile, strength) = if i < nation_order.len() {
+                let mn = &map.nations[nation_order[i]];
                 let t = map.tile_ref(mn.x.min(map.width - 1), mn.y.min(map.height - 1));
                 (mn.name.clone(), Some(t), mn.strength)
             } else {
@@ -1413,6 +1454,101 @@ impl VecFrontEnv {
             PyArray1::from_vec(py, spcs),
         ))
     }
+
+    /// Collect focused opening & early-contact teacher steps (`tick - start_tick <= max_opening_ticks`)
+    /// across all parallel environments (resetting each env as soon as it passes `max_opening_ticks`)
+    /// for targeted Hybrid Opening + Replay Imitation warm-start!
+    #[pyo3(signature = (steps_per_env, max_opening_ticks = 450))]
+    fn collect_opening_teacher_steps<'py>(
+        &mut self,
+        py: Python<'py>,
+        steps_per_env: usize,
+        max_opening_ticks: u32,
+    ) -> PyResult<(
+        Bound<'py, PyDict>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+        Bound<'py, PyArray1<i64>>,
+    )> {
+        let map_pool = &self.map_pool;
+        let rs = self.ruleset;
+        let tier = self.curriculum_tier;
+        let buff = self.opponent_buff;
+        let nh = self.num_humans;
+        let nb = self.num_bots;
+        let mt = self.max_ticks;
+        let gamma = self.gamma;
+        let shaping = self.shaping_coef;
+        let snet = self.start_net.as_ref();
+        let lnets = &self.league_nets;
+
+        let chunks: Vec<Vec<(StrategyObs, i64, i64, i64, i64)>> = py.allow_threads(|| {
+            self.envs
+                .par_iter_mut()
+                .map(|e| {
+                    let mut buf = Vec::with_capacity(steps_per_env);
+                    e.reset(map_pool, rs, tier, buff, nh, nb, mt, snet, lnets);
+                    for _ in 0..steps_per_env {
+                        if e.sim.tick.saturating_sub(e.sim.start_tick) > max_opening_ticks {
+                            e.reset(map_pool, rs, tier, buff, nh, nb, mt, snet, lnets);
+                        }
+                        let o = e.last_obs.clone();
+                        let dec = grandmaster_teacher_decision(&e.sim, e.agent_id, &o);
+                        buf.push((
+                            o,
+                            dec.mil_action as i64,
+                            dec.ratio_action as i64,
+                            dec.econ_action as i64,
+                            dec.special_action as i64,
+                        ));
+                        e.step_decision(
+                            dec.mil_action,
+                            dec.ratio_action,
+                            dec.econ_action,
+                            dec.special_action,
+                            gamma,
+                            shaping,
+                            map_pool,
+                            rs,
+                            tier,
+                            buff,
+                            nh,
+                            nb,
+                            mt,
+                            snet,
+                            lnets,
+                        );
+                    }
+                    buf
+                })
+                .collect()
+        });
+
+        let total: usize = chunks.iter().map(|c| c.len()).sum();
+        let mut all_obs = Vec::with_capacity(total);
+        let mut mils = Vec::with_capacity(total);
+        let mut rats = Vec::with_capacity(total);
+        let mut ecos = Vec::with_capacity(total);
+        let mut spcs = Vec::with_capacity(total);
+        for c in chunks {
+            for (o, m, r, ec, sp) in c {
+                all_obs.push(o);
+                mils.push(m);
+                rats.push(r);
+                ecos.push(ec);
+                spcs.push(sp);
+            }
+        }
+        let d = pack_obs_dict(py, &all_obs)?;
+        Ok((
+            d,
+            PyArray1::from_vec(py, mils),
+            PyArray1::from_vec(py, rats),
+            PyArray1::from_vec(py, ecos),
+            PyArray1::from_vec(py, spcs),
+        ))
+    }
 }
 
 /// Generate paired-seed counterfactual spawn-quality rollouts in parallel via Rayon!
@@ -1507,7 +1643,18 @@ fn collect_start_dataset<'py>(
                 let experts = OpponentStyle::expert_archetypes();
                 let mut opp_specs: Vec<(PlayerId, PlayerType, OpponentStyle, f64)> = Vec::new();
                 if crowded_lobby {
-                    let num_nations = rng.gen_range(16..=30);
+                    let manifest_n = map.nations.len();
+                    let num_nations = if manifest_n > 0 {
+                        if rng.gen_bool(0.75) {
+                            manifest_n.min(76)
+                        } else {
+                            let lo = (manifest_n / 4).clamp(10, 22);
+                            let hi = (manifest_n / 2).clamp(lo, 36);
+                            rng.gen_range(lo..=hi)
+                        }
+                    } else {
+                        rng.gen_range(16..=30)
+                    };
                     for i in 0..num_nations {
                         let strength = map.nations.get(i).map(|n| n.strength).unwrap_or(1.0);
                         let pid = base_sim.add_player(format!("N_{}", i), PlayerType::Nation, PlayerBuffs::default());
@@ -1520,7 +1667,7 @@ fn collect_start_dataset<'py>(
                         let st = if rng.gen_bool(0.35) { OpponentStyle::GoodHuman } else { experts[rng.gen_range(0..experts.len())] };
                         opp_specs.push((pid, PlayerType::Human, st, 1.0));
                     }
-                    let c_bots = rng.gen_range(12..=20);
+                    let c_bots = rng.gen_range(16..=26);
                     for i in 0..c_bots {
                         let pid = base_sim.add_player(format!("B_{}", i), PlayerType::Bot, PlayerBuffs::default());
                         opp_specs.push((pid, PlayerType::Bot, OpponentStyle::Bot, 1.0));
@@ -1548,10 +1695,10 @@ fn collect_start_dataset<'py>(
                         let mut b = ScriptedBot::new(pid, st, &mut rng);
                         if st == OpponentStyle::Nation {
                             b.cadence = match cfg.difficulty {
-                                Difficulty::Easy => rng.gen_range(40..=60),
-                                Difficulty::Medium => rng.gen_range(30..=45),
-                                Difficulty::Hard => rng.gen_range(20..=34),
-                                Difficulty::Impossible => rng.gen_range(14..=26),
+                                Difficulty::Easy => rng.gen_range(65..=100),
+                                Difficulty::Medium => rng.gen_range(55..=70),
+                                Difficulty::Hard => rng.gen_range(45..=60),
+                                Difficulty::Impossible => rng.gen_range(30..=50),
                             };
                             b.offset = rng.gen_range(0..b.cadence.max(1));
                         }
@@ -1628,10 +1775,10 @@ fn collect_start_dataset<'py>(
                         let mut b = ScriptedBot::new(pid, st, &mut roll_rng);
                         if st == OpponentStyle::Nation {
                             b.cadence = match cfg.difficulty {
-                                Difficulty::Easy => roll_rng.gen_range(40..=60),
-                                Difficulty::Medium => roll_rng.gen_range(30..=45),
-                                Difficulty::Hard => roll_rng.gen_range(20..=34),
-                                Difficulty::Impossible => roll_rng.gen_range(14..=26),
+                                Difficulty::Easy => roll_rng.gen_range(65..=100),
+                                Difficulty::Medium => roll_rng.gen_range(55..=70),
+                                Difficulty::Hard => roll_rng.gen_range(45..=60),
+                                Difficulty::Impossible => roll_rng.gen_range(30..=50),
                             };
                             b.offset = roll_rng.gen_range(0..b.cadence.max(1));
                         }
@@ -1660,10 +1807,10 @@ fn collect_start_dataset<'py>(
 
                     let mut a_state = AgentRuntimeState::default();
                     while !sim.done && sim.players[aid as usize].alive && sim.tick < rollout_ticks {
-                        if sim.tick % 6 == 0 {
+                        if sim.tick % 4 == 0 {
                             let o = extract_strategy_obs_with_state(&sim, aid, &mut a_state);
                             let dec = if let Some(ref snet) = strategy_net {
-                                snet.select_greedy(&o)
+                                snet.select_with_config(&o, SamplingConfig::alphastar(), &mut roll_rng)
                             } else {
                                 grandmaster_teacher_decision(&sim, aid, &o)
                             };
@@ -1793,7 +1940,7 @@ fn evaluate_rust_agent<'py>(
     seed: u64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let rs = parse_ruleset_mode(ruleset);
-    let map_pool = load_map_pool(&map_dirs, variant, max_dim, 0, seed)?;
+    let map_pool = load_map_pool_scaled(&map_dirs, variant, max_dim, 0, true, seed)?;
     if let Some(ref p) = start_net_path {
         if !Path::new(p).exists() {
             return Err(PyRuntimeError::new_err(format!("start_net_path does not exist: {}", p)));
@@ -1843,9 +1990,19 @@ fn evaluate_rust_agent<'py>(
                 let mut a_state = AgentRuntimeState::default();
                 let mut agent_alive_tick = 0u32;
                 // Stop immediately once Oscar dies — zero wasted bot-vs-bot post-mortem ticks!
+                let mut act_rng = ChaCha8Rng::seed_from_u64(seed.wrapping_add((gi as u64 + 1) * 131_071));
                 while !sim.done && sim.players[agent_id as usize].alive {
                     agent_alive_tick = sim.tick;
-                    agent.step_with_state(&mut sim, agent_id, &mut a_state);
+                    if sim.tick % agent.decision_interval == 0 {
+                        let (obs, dec) = agent.decide_with_sampling(
+                            &sim,
+                            agent_id,
+                            &mut a_state,
+                            SamplingConfig::alphastar(),
+                            &mut act_rng,
+                        );
+                        execute_strategy_decision_with_state(&mut sim, agent_id, &obs, dec, &mut a_state);
+                    }
                     for opp in &mut opponents {
                         if let OpponentController::Scripted(bot) = opp {
                             bot.act(&mut sim);
@@ -1964,7 +2121,7 @@ impl EvalVecEnv {
         seed: u64,
     ) -> PyResult<Self> {
         let rs = parse_ruleset_mode(ruleset);
-        let map_pool = load_map_pool(&map_dirs, variant, max_dim, 0, seed)?;
+        let map_pool = load_map_pool_scaled(&map_dirs, variant, max_dim, 0, true, seed)?;
         let start_net = match start_net_path {
             Some(p) => {
                 if !Path::new(&p).exists() {

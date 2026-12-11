@@ -509,9 +509,7 @@ pub fn extract_strategy_obs_with_state(
     for &sh in &sim.map.shore_tiles {
         if sim.owner(sh) == pid {
             has_shore = true;
-            if sim.config.ruleset != Ruleset::FrontWars || sim.map.is_ocean_shore(sh) {
-                has_port_shore = true;
-            }
+            has_port_shore = true;
             let (wcs, wcnt) = sim.map.adjacent_water_comps(sh);
             for &wc in &wcs[..wcnt] {
                 my_wcomps.insert(wc);

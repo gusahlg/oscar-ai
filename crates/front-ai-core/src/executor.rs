@@ -1206,33 +1206,62 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
             }
         }
 
-        // D. Optimal Peak-Interest + Sustained-Queue Terra Nullius Engine:
+        // D. Real-Engine Opening Tempo + Peak-Interest Terra Nullius Engine:
+        // Match real Hard/Impossible Nations' tick-0 `troops/2` burst (`48%`) when unbordered so we
+        // saturate `TERRA_NULLIUS_MIN_COST=5` max expansion speed and snowball border length O(t^2)
+        // to 3.5%+ land by t=220 instead of getting boxed in!
         let tn_active = outgoing.get(&0).copied().unwrap_or(0.0);
         let tn_border_frac = obs.global[57];
-        let tn_floor = if sim.tick < sim.start_tick + 300 { 0.28 } else { 0.33 };
-        let tn_min_stack = (troops * 0.36).max(25_000.0);
-        let want_tn = obs.mil_mask[1] && troop_ratio > tn_floor && tn_active < tn_min_stack;
+        let hostile_nbr_count = obs.global[97] * 6.0;
+        let ticks_since_start = sim.tick.saturating_sub(sim.start_tick);
+        let tick0_burst = ticks_since_start < 16 && tn_active < 1_000.0 && hostile_nbr_count < 0.5 && total_in < 1.0;
+        let unbordered_early = ticks_since_start < 260 && hostile_nbr_count < 0.5 && total_in < 1.0;
 
-        if let Some((sc, a, r)) = best_pvp {
-            if sc > 8.5 || !want_tn || tn_border_frac < 0.15 {
-                mil_action = a;
-                ratio_action = r;
-            }
-        }
-        if mil_action == 0 && want_tn && (tn_border_frac > 0.14 || troop_ratio < 0.48) {
+        // Compound-interest optimal TN expansion:
+        // 1) Fire ONE tick-0 48% burst (exact Nation `troops / 2` parity!) to ignite perimeter O(t^2) growth.
+        // 2) Immediately let home troops compound toward the 35-42% peak-growth sweet spot (NEVER drain to 4%!),
+        //    sending crisp 20-32% follow-up waves whenever tr > 0.34 (unbordered) or tr > 0.38 (bordered).
+        let tn_floor = if unbordered_early { 0.24 } else { 0.36 };
+        let tn_min_stack = (troops * 0.38).max(18_000.0);
+        let want_tn = obs.mil_mask[1]
+            && (tick0_burst
+                || (!obs.tn_needs_boat && troop_ratio > tn_floor && tn_active < tn_min_stack)
+                || (obs.tn_needs_boat && troop_ratio > 0.48));
+
+        if tick0_burst && !obs.tn_needs_boat && obs.mil_mask[1] {
             mil_action = 1;
-            ratio_action = if troop_ratio > 0.44 {
-                2 // 32% strong continuous wave!
+            ratio_action = 3; // Exact 48% tick-0 opening burst!
+        } else if unbordered_early && want_tn && !obs.tn_needs_boat {
+            mil_action = 1;
+            ratio_action = if troop_ratio > 0.38 {
+                2 // 32% -> lands right back in 26-34% peak regen!
             } else {
-                1 // 20% sustained wave!
+                1 // 20% -> keeps home troops safely compounding!
             };
-        } else if mil_action == 0 {
-            if let Some((_, a, r)) = best_pvp.or(best_bot).or(best_boat) {
-                mil_action = a;
-                ratio_action = r;
-            } else if want_tn {
+        } else {
+            if let Some((sc, a, r)) = best_pvp {
+                if sc > 8.5 || !want_tn || tn_border_frac < 0.15 {
+                    mil_action = a;
+                    ratio_action = r;
+                }
+            }
+            if mil_action == 0 && want_tn && !obs.tn_needs_boat && (tn_border_frac > 0.14 || troop_ratio < 0.48) {
                 mil_action = 1;
-                ratio_action = 1;
+                ratio_action = if troop_ratio > 0.46 {
+                    3 // 48% strong continuous wave!
+                } else if troop_ratio > 0.34 {
+                    2 // 32% sustained wave!
+                } else {
+                    1 // 20% wave!
+                };
+            } else if mil_action == 0 {
+                if let Some((_, a, r)) = best_pvp.or(best_bot).or(best_boat) {
+                    mil_action = a;
+                    ratio_action = r;
+                } else if want_tn {
+                    mil_action = 1;
+                    ratio_action = if obs.tn_needs_boat { 2 } else { 1 };
+                }
             }
         }
     }

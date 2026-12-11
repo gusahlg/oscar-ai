@@ -65,6 +65,14 @@ pub struct ScriptedBot {
     pub eco_bias: f64,
     pub last_nuke_tick: Tick,
     pub spawned: bool,
+    /// Exact NationExecution.ts:218-221 tick-0 `forceSendAttack(TN)` flag
+    pub did_initial_expand: bool,
+    /// Boat-landing attack IDs already followed up by land (`NationAttackBehavior.ts:164`)
+    pub followed_boat_ids: Vec<u32>,
+    /// Dedicated runaway-leader nuke fund (`NationStructureBehavior.ts:105`)
+    pub nuke_fund: u64,
+    pub prev_gold_earned: u64,
+    pub built_crowded_first_struct: bool,
 }
 
 impl ScriptedBot {
@@ -78,11 +86,12 @@ impl ScriptedBot {
                 0.3,
                 0.0,
             ),
+            // Exact OpenFrontIO NationExecution.ts:77-79 ratios (50-60% trigger, 30-40% reserve, 10-20% expand!)
             OpponentStyle::Nation => (
-                rng.gen_range(35..=55),
-                rng.gen_range(48..=58) as f64 / 100.0,
+                rng.gen_range(45..=60),
+                rng.gen_range(50..=60) as f64 / 100.0,
                 rng.gen_range(30..=40) as f64 / 100.0,
-                rng.gen_range(15..=25) as f64 / 100.0,
+                rng.gen_range(10..=20) as f64 / 100.0,
                 0.55,
                 0.6,
             ),
@@ -156,6 +165,11 @@ impl ScriptedBot {
             eco_bias,
             last_nuke_tick: 0,
             spawned: false,
+            did_initial_expand: false,
+            followed_boat_ids: Vec::new(),
+            nuke_fund: 0,
+            prev_gold_earned: 0,
+            built_crowded_first_struct: false,
         }
     }
 
@@ -272,6 +286,20 @@ impl ScriptedBot {
         let cad = self.cadence.max(1);
         let phase = (sim.tick + self.offset) % cad;
         if self.style == OpponentStyle::Nation {
+            // Exact OpenFrontIO NationExecution.ts:218-221 + NationAttackBehavior.ts:1177:
+            // Immediately fire `forceSendAttack(TerraNullius)` sending `troops / 2` on tick 0 after spawn!
+            if !self.did_initial_expand {
+                self.did_initial_expand = true;
+                let half = (sim.players[pid as usize].troops * 0.5).floor() as u64;
+                if half >= 100 {
+                    let _ = sim.apply_action(pid, GameAction::Attack { target: 0, troops: half });
+                }
+                return;
+            }
+            // Exact NationExecution.ts:238-239: every tick follow up boat beachheads & punish idle spawns!
+            self.follow_up_landings(sim);
+            self.strike_idle_spawn(sim);
+
             if phase == 0 {
                 self.act_nation(sim);
             } else if cad >= 9 && (phase == cad / 3 || phase == (cad * 2) / 3) {
@@ -355,6 +383,86 @@ impl ScriptedBot {
         }
     }
 
+    /// Exact OpenFrontIO NationAttackBehavior.ts:164 — Hard/Impossible immediately push by land from fresh boat beachheads!
+    fn follow_up_landings(&mut self, sim: &mut GameSim) {
+        if !matches!(sim.config.difficulty, Difficulty::Hard | Difficulty::Impossible) {
+            return;
+        }
+        let pid = self.player_id;
+        // Prune completed attack IDs
+        self.followed_boat_ids
+            .retain(|&id| sim.attacks.iter().any(|a| a.active && a.id == id));
+        let fresh: Vec<(u32, PlayerId)> = sim
+            .attacks
+            .iter()
+            .filter(|a| {
+                a.active
+                    && a.attacker == pid
+                    && a.is_boat_landing
+                    && !self.followed_boat_ids.contains(&a.id)
+            })
+            .map(|a| (a.id, a.target))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        for (aid, tgt) in fresh {
+            self.followed_boat_ids.push(aid);
+            let troops = sim.players[pid as usize].troops;
+            let max_t = sim.max_troops(pid);
+            let res_ratio = if tgt == 0 { self.expand_ratio } else { self.reserve_ratio };
+            let send = (troops - max_t * res_ratio).max(0.0).min(troops * 0.45) as u64;
+            if send >= 300 {
+                let _ = sim.apply_action(pid, GameAction::Attack { target: tgt, troops: send });
+            }
+        }
+    }
+
+    /// Exact OpenFrontIO NationAttackBehavior.ts:68-75 — punish bordering players sitting idle on spawn!
+    fn strike_idle_spawn(&mut self, sim: &mut GameSim) {
+        let grace = match sim.config.difficulty {
+            Difficulty::Medium => 60,
+            Difficulty::Hard => 40,
+            Difficulty::Impossible => 20,
+            _ => return,
+        };
+        let elapsed = sim.tick.saturating_sub(sim.start_tick);
+        if elapsed < grace || elapsed > 300 || sim.tick % 5 != (self.player_id as u32 % 5) {
+            return;
+        }
+        let pid = self.player_id;
+        let troops = sim.players[pid as usize].troops;
+        let max_t = sim.max_troops(pid);
+        if troops < max_t * 0.25 {
+            return;
+        }
+        // Threshold for "still sitting on initial spawn footprint"
+        let idle_tile_thresh = ((120.0 * sim.map.area_scale).ceil() as u32).max(2);
+        let nbrs = sim.border_neighbors(pid);
+        for &tid in nbrs.keys() {
+            if tid == 0 || sim.is_allied(pid, tid) {
+                continue;
+            }
+            let q = &sim.players[tid as usize];
+            if !q.alive || q.player_type == PlayerType::Bot {
+                continue;
+            }
+            if q.num_tiles_owned <= idle_tile_thresh && troops > q.troops * 1.15 {
+                let already = sim
+                    .attacks
+                    .iter()
+                    .any(|a| a.active && a.attacker == pid && a.target == tid);
+                if !already {
+                    let send = (troops - max_t * self.expand_ratio).max(troops * 0.30).min(troops * 0.55) as u64;
+                    if send >= 300 {
+                        let _ = sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     fn act_nation(&mut self, sim: &mut GameSim) {
         let pid = self.player_id;
         let diff = sim.config.difficulty;
@@ -410,22 +518,62 @@ impl ScriptedBot {
         // 4. Military block (isolated so nuclear logic NEVER suffers early-return starvation!)
         self.act_nation_military(sim);
 
-        // 5. Decoupled Nuclear strikes (always evaluated independently!)
-        let nuke_cd = if is_impossible { 70 } else if is_hard_plus { 95 } else { 140 };
+        // 5. Decoupled Nuclear strikes (always evaluated independently; matches NationNukeBehavior!)
+        // Includes runaway-leader nuke fund, CROWN_NEAR_WIN_SHARE (50%) universal targeting, & Hard/Imp strike follow-up!
+        let nuke_cd = if is_impossible { 65 } else if is_hard_plus { 90 } else { 140 };
         if sim.tick >= self.last_nuke_tick + nuke_cd {
             let gold = sim.players[pid as usize].gold;
-            if is_hard_plus && gold >= sim.unit_cost(pid, UnitType::HydrogenBomb) {
-                if let Some(tile) = find_best_nuke_target(sim, pid, None, true) {
+            let leader = sim
+                .players
+                .iter()
+                .skip(1)
+                .filter(|q| q.alive && q.id != pid && q.player_type != PlayerType::Bot && !sim.is_allied(pid, q.id))
+                .max_by_key(|q| q.num_tiles_owned)
+                .map(|q| (q.id, q.num_tiles_owned as f64 / non_fallout));
+            let crown_target = leader.and_then(|(lid, sh)| if sh >= 0.30 { Some(lid) } else { None });
+            let hydro_cost = sim.unit_cost(pid, UnitType::HydrogenBomb);
+            let atom_cost = sim.unit_cost(pid, UnitType::AtomBomb);
+
+            let mut launched_target: Option<PlayerId> = None;
+            if is_hard_plus && gold >= hydro_cost {
+                if let Some(tile) = find_best_nuke_target(sim, pid, crown_target, true)
+                    .or_else(|| find_best_nuke_target(sim, pid, None, true))
+                {
+                    let tid = sim.owner(tile);
                     if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::HydrogenBomb, tile }) {
                         self.last_nuke_tick = sim.tick;
-                        return;
+                        self.nuke_fund = self.nuke_fund.saturating_sub(hydro_cost);
+                        launched_target = Some(tid);
                     }
                 }
             }
-            if gold >= sim.unit_cost(pid, UnitType::AtomBomb) {
-                if let Some(tile) = find_best_nuke_target(sim, pid, None, false) {
+            if launched_target.is_none() && gold >= atom_cost {
+                let target_pref = if leader.map_or(false, |(_, sh)| sh >= 0.50) {
+                    crown_target
+                } else {
+                    None
+                };
+                if let Some(tile) = find_best_nuke_target(sim, pid, target_pref, false)
+                    .or_else(|| find_best_nuke_target(sim, pid, None, false))
+                {
+                    let tid = sim.owner(tile);
                     if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::AtomBomb, tile }) {
                         self.last_nuke_tick = sim.tick;
+                        self.nuke_fund = self.nuke_fund.saturating_sub(atom_cost);
+                        launched_target = Some(tid);
+                    }
+                }
+            }
+            // Exact NationNukeBehavior follow-up strike: if Hard/Imp nuked a bordering enemy, press immediately!
+            if is_hard_plus {
+                if let Some(tid) = launched_target {
+                    if tid != 0 && sim.border_neighbors(pid).contains_key(&tid) && !sim.is_allied(pid, tid) {
+                        let troops = sim.players[pid as usize].troops;
+                        let max_t = sim.max_troops(pid);
+                        let send = (troops - max_t * self.reserve_ratio).max(0.0).min(troops * 0.40) as u64;
+                        if send >= 400 {
+                            let _ = sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
+                        }
                     }
                 }
             }
@@ -705,9 +853,38 @@ impl ScriptedBot {
         }
     }
 
-    fn try_nation_structures(&self, sim: &mut GameSim) {
+    fn try_nation_structures(&mut self, sim: &mut GameSim) {
         let pid = self.player_id;
-        let gold = sim.players[pid as usize].gold;
+        let diff = sim.config.difficulty;
+        let is_hard_plus = matches!(diff, Difficulty::Hard | Difficulty::Impossible);
+        let is_impossible = diff == Difficulty::Impossible;
+
+        // Exact NationStructureBehavior.ts:105 runaway-leader nuke fund (Hard=20%, Imp=30% of gold earned up to H-bomb price!)
+        let earned_now = sim.players[pid as usize].total_gold_earned;
+        let delta_gold = earned_now.saturating_sub(self.prev_gold_earned);
+        self.prev_gold_earned = earned_now;
+        let non_fallout = sim.non_fallout_land().max(1) as f64;
+        let has_runaway = sim.players.iter().skip(1).any(|q| {
+            q.alive
+                && q.id != pid
+                && q.player_type != PlayerType::Bot
+                && !sim.is_allied(pid, q.id)
+                && (q.num_tiles_owned as f64 / non_fallout) > 0.25
+        });
+        let hydro_cost = sim.unit_cost(pid, UnitType::HydrogenBomb);
+        if has_runaway && delta_gold > 0 {
+            let fund_share = match diff {
+                Difficulty::Easy => 0.0,
+                Difficulty::Medium => 0.10,
+                Difficulty::Hard => 0.20,
+                Difficulty::Impossible => 0.30,
+            };
+            let add = ((delta_gold as f64) * fund_share).floor() as u64;
+            self.nuke_fund = (self.nuke_fund.saturating_add(add)).min(hydro_cost);
+        } else if !has_runaway {
+            self.nuke_fund = 0;
+        }
+        let raw_gold = sim.players[pid as usize].gold;
         let cities = sim.players[pid as usize].owned_count(UnitType::City);
         let ports = sim.players[pid as usize].owned_count(UnitType::Port);
         let factories = sim.players[pid as usize].owned_count(UnitType::Factory);
@@ -715,7 +892,48 @@ impl ScriptedBot {
         let warships = sim.players[pid as usize].owned_count(UnitType::Warship);
         let silos = sim.players[pid as usize].owned_count(UnitType::MissileSilo);
         let sams = sim.players[pid as usize].owned_count(UnitType::SAMLauncher);
-        let is_hard_plus = matches!(sim.config.difficulty, Difficulty::Hard | Difficulty::Impossible);
+
+        let min_cities_for_save = match diff {
+            Difficulty::Easy => 999,
+            Difficulty::Medium => 3,
+            Difficulty::Hard => 4,
+            Difficulty::Impossible => 5,
+        };
+        let gold = if cities >= min_cities_for_save {
+            raw_gold.saturating_sub(self.nuke_fund)
+        } else {
+            raw_gold
+        };
+
+        // Exact NationStructureBehavior.ts:205 HIGH_NATION_DENSITY_THRESHOLD (1 / 7500):
+        // On crowded maps, build a Port (or Factory if landlocked) as structure #1!
+        if !self.built_crowded_first_struct && cities == 0 && ports == 0 && factories == 0 {
+            let virtual_land = (sim.map.num_land_tiles as f64) / sim.map.area_scale;
+            let num_nations = sim
+                .players
+                .iter()
+                .skip(1)
+                .filter(|q| q.alive && q.player_type != PlayerType::Bot)
+                .count() as f64;
+            if num_nations / virtual_land.max(1.0) > (1.0 / 7500.0) {
+                if gold >= sim.unit_cost(pid, UnitType::Port) {
+                    if let Some(t) = find_best_port_tile(sim, pid) {
+                        if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Port, tile: t }) {
+                            self.built_crowded_first_struct = true;
+                            return;
+                        }
+                    }
+                }
+                if gold >= sim.unit_cost(pid, UnitType::Factory) {
+                    if let Some(t) = find_best_factory_tile(sim, pid) {
+                        if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Factory, tile: t }) {
+                            self.built_crowded_first_struct = true;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
 
         let city_cost = sim.unit_cost(pid, UnitType::City);
         if gold >= city_cost && (cities == 0 || cities <= ports + factories) {
@@ -735,6 +953,12 @@ impl ScriptedBot {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Port, tile: t }) {
                     return;
                 }
+            } else if is_hard_plus {
+                if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::Port) {
+                    if sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid }) {
+                        return;
+                    }
+                }
             }
         }
         let fac_cost = sim.unit_cost(pid, UnitType::Factory);
@@ -743,12 +967,35 @@ impl ScriptedBot {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::Factory, tile: t }) {
                     return;
                 }
+            } else if is_hard_plus {
+                if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::Factory) {
+                    if sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid }) {
+                        return;
+                    }
+                }
             }
         }
-        if is_hard_plus && cities >= 2 && dps < 2 && gold >= sim.unit_cost(pid, UnitType::DefensePost) {
-            if let Some(t) = find_best_defense_post_tile(sim, pid) {
-                if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile: t }) {
-                    return;
+        // Proactive Defense Posts on Hard/Impossible once cities >= 2 (up to 0.5 per city, max 4)
+        let max_proactive_dps = if is_hard_plus && cities >= 2 {
+            (cities / 2).clamp(1, 4)
+        } else {
+            0
+        };
+        if max_proactive_dps > 0 && dps < max_proactive_dps && gold >= sim.unit_cost(pid, UnitType::DefensePost) {
+            let my_tr = sim.players[pid as usize].troops;
+            let threat_mult = if is_impossible { 0.5 } else { 1.0 };
+            let has_threat = sim.border_neighbors(pid).keys().any(|&nid| {
+                nid != 0
+                    && !sim.is_allied(pid, nid)
+                    && sim.players[nid as usize].alive
+                    && sim.players[nid as usize].player_type != PlayerType::Bot
+                    && sim.players[nid as usize].troops >= my_tr * threat_mult
+            });
+            if has_threat {
+                if let Some(t) = find_best_defense_post_tile(sim, pid) {
+                    if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::DefensePost, tile: t }) {
+                        return;
+                    }
                 }
             }
         }
@@ -765,16 +1012,38 @@ impl ScriptedBot {
                 }
             }
         }
-        if gold >= sim.unit_cost(pid, UnitType::MissileSilo) && silos == 0 && cities >= 2 {
+        // Exact FIRST_MISSILE_SILO_RATIO = 0.4, MAX_MISSILE_SILOS = 3
+        let desired_silos = if cities >= 2 {
+            (((cities as f64) * 0.2).floor() as u32).max(1).min(3)
+        } else {
+            0
+        };
+        if gold >= sim.unit_cost(pid, UnitType::MissileSilo) && silos < desired_silos {
             if let Some(t) = find_best_interior_tile(sim, pid) {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::MissileSilo, tile: t }) {
                     return;
                 }
+            } else if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::MissileSilo) {
+                if sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid }) {
+                    return;
+                }
             }
         }
-        if gold >= sim.unit_cost(pid, UnitType::SAMLauncher) && sams < (cities / 3).max(1) && cities >= 3 {
+        // Exact SAM_RATIO_BY_DIFFICULTY (0.15/0.20/0.25/0.30) + SAM_UPGRADE_WHEN_COVERED on Hard/Imp!
+        let sam_ratio = match diff {
+            Difficulty::Easy => 0.15,
+            Difficulty::Medium => 0.20,
+            Difficulty::Hard => 0.25,
+            Difficulty::Impossible => 0.30,
+        };
+        let desired_sams = (((cities as f64) * sam_ratio).floor() as u32).max(if cities >= 3 { 1 } else { 0 });
+        if gold >= sim.unit_cost(pid, UnitType::SAMLauncher) && sams < desired_sams {
             if let Some(t) = find_best_sam_tile(sim, pid) {
                 let _ = sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::SAMLauncher, tile: t });
+            } else if is_hard_plus {
+                if let Some(uid) = find_upgradable_structure(sim, pid, UnitType::SAMLauncher) {
+                    let _ = sim.apply_action(pid, GameAction::UpgradeStructure { unit_id: uid });
+                }
             }
         }
     }
@@ -1403,15 +1672,14 @@ pub fn find_best_interior_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> 
     best.map(|(_, t)| t)
 }
 
-/// Optimal coastal Port tile: valid shore (ocean shore in FrontWars), spaced >= 15, near core cities.
+/// Optimal coastal Port tile: any valid shore (preferring open ocean), spaced >= 15, near core cities.
 pub fn find_best_port_tile(sim: &GameSim, pid: PlayerId) -> Option<TileRef> {
-    let require_ocean = sim.config.ruleset == Ruleset::FrontWars;
     let valid_shores: Vec<TileRef> = sim
         .map
         .shore_tiles
         .iter()
         .copied()
-        .filter(|&t| sim.owner(t) == pid && (!require_ocean || sim.map.is_ocean_shore(t)))
+        .filter(|&t| sim.owner(t) == pid)
         .collect();
     if valid_shores.is_empty() {
         return None;

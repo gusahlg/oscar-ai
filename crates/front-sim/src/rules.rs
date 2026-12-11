@@ -61,30 +61,20 @@ pub const MAX_BOATS: usize = 3;
 pub const INSTANT_CONQUEST_TILES_BASE: f64 = 100.0;
 
 pub fn start_manpower(
-    ruleset: Ruleset,
+    _ruleset: Ruleset,
     difficulty: Difficulty,
     player_type: PlayerType,
-    nation_strength: f64,
+    _nation_strength: f64,
 ) -> f64 {
+    // Exact `@openfront/engine` EngineConfig.ts:667-689 (identical for BOTH OpenFront & FRONTWARS_RULES=1!)
     match player_type {
         PlayerType::Bot => 10_000.0,
         PlayerType::Human => 25_000.0,
-        PlayerType::Nation => match ruleset {
-            Ruleset::FrontWars => {
-                let base = match difficulty {
-                    Difficulty::Easy => 2_500.0,
-                    Difficulty::Medium => 5_000.0,
-                    Difficulty::Hard => 20_000.0,
-                    Difficulty::Impossible => 50_000.0,
-                };
-                base * nation_strength
-            }
-            Ruleset::OpenFront => match difficulty {
-                Difficulty::Easy => 12_500.0,
-                Difficulty::Medium => 18_750.0,
-                Difficulty::Hard => 25_000.0,
-                Difficulty::Impossible => 31_250.0,
-            },
+        PlayerType::Nation => match difficulty {
+            Difficulty::Easy => 12_500.0,
+            Difficulty::Medium => 18_750.0,
+            Difficulty::Hard => 25_000.0,
+            Difficulty::Impossible => 31_250.0,
         },
     }
 }
@@ -147,9 +137,10 @@ pub fn troop_increase_rate(
     (player.troops + to_add).min(max_t) - player.troops
 }
 
-pub fn gold_addition_rate(ruleset: Ruleset, player: &PlayerState, global_gold_mult: f64) -> u64 {
-    let base = match (ruleset, player.player_type) {
-        (Ruleset::OpenFront, PlayerType::Bot) => 50.0,
+pub fn gold_addition_rate(_ruleset: Ruleset, player: &PlayerState, global_gold_mult: f64) -> u64 {
+    // Exact `@openfront/engine` EngineConfig.ts:691-700 (Bots=50, Humans/Nations=100 for BOTH rulesets!)
+    let base = match player.player_type {
+        PlayerType::Bot => 50.0,
         _ => 100.0,
     };
     (base * global_gold_mult * player.buffs.gold_mult).floor() as u64
@@ -306,10 +297,8 @@ pub fn compute_attack_logic(inp: &AttackCalcInput) -> AttackOutcome {
     if matches!(inp.attacker_type, PlayerType::Human | PlayerType::Nation)
         && def.player_type == PlayerType::Bot
     {
-        mag *= match inp.ruleset {
-            Ruleset::FrontWars => 0.8,
-            Ruleset::OpenFront => 0.7,
-        };
+        // Exact `@openfront/engine` BOT_DEFENDER_LOSS_MULT = 0.7 (both OpenFront & FRONTWARS_RULES=1!)
+        mag *= 0.7;
     }
 
     let attacker_virtual_tiles = (inp.attacker_tiles as f64) * tile_weight;
@@ -322,94 +311,46 @@ pub fn compute_attack_logic(inp: &AttackCalcInput) -> AttackOutcome {
     let traitor_speed_mod = if def.is_traitor { TRAITOR_SPEED_DEBUFF } else { 1.0 };
     let troop_ratio = def.troops / inp.attack_troops.max(1.0);
 
-    match inp.ruleset {
-        Ruleset::FrontWars => {
-            let large_loss_mod = if attacker_virtual_tiles > 100_000.0 {
-                (100_000.0 / attacker_virtual_tiles).sqrt()
-            } else {
-                1.0
-            };
-            let large_speed_malus = if attacker_virtual_tiles > 75_000.0 {
-                (75_000.0 / attacker_virtual_tiles).powf(0.6)
-            } else {
-                1.0
-            };
+    // Exact `@openfront/engine` v35+ attackLogic (EngineConfig.ts:547-638, identical for OpenFront & FRONTWARS_RULES=1!)
+    let _ = inp.ruleset;
+    let large_attacker_bonus = large_territory_bonus(attacker_virtual_tiles, LARGE_ATTACKER_DEPTH);
+    let large_defender_bonus = large_territory_bonus(defender_virtual_tiles, LARGE_DEFENDER_DEPTH);
+    let large_attacker_speed = large_territory_bonus(attacker_virtual_tiles, LARGE_ATTACKER_SPEED_DEPTH);
 
-            let full_attacker_loss = within(troop_ratio, 0.6, 2.0)
-                * mag
-                * 0.8
-                * large_loss_mod
-                * traitor_loss_mod;
+    let full_attacker_loss = mag
+        * traitor_loss_mod
+        * within(troop_ratio, CHEAPEST_TROOP_RATIO, 2.0)
+        * (ATTACKER_LOSS_BASE * large_attacker_bonus * large_defender_bonus
+            + ATTACKER_LOSS_PER_DENSITY * defender_troop_loss_full);
 
-            let full_tiles_per_tick_used = within(def.troops / (5.0 * inp.attack_troops.max(1.0)), 0.2, 1.5)
-                * tile_cost
-                * large_speed_malus
-                * traitor_speed_mod;
+    let speed_cost =
+        (within(troop_ratio, 0.82, 7.5) * within(troop_ratio / 20.0, 1.0, 50.0))
+            / SPEED_COST_DIVISOR;
 
-            let full_tick_budget = within((10.0 * inp.attack_troops) / def.troops.max(1.0), 0.01, 0.5)
-                * virtual_border
-                * 3.0;
+    let full_tick_fraction = (speed_cost
+        * tile_cost
+        * large_attacker_speed
+        * large_defender_bonus
+        * traitor_speed_mod)
+        / virtual_border;
 
-            AttackOutcome {
-                attacker_troop_loss: (full_attacker_loss * tile_weight) / inp.attacker_efficiency_mult.max(0.1),
-                defender_troop_loss,
-                tick_fraction: (full_tiles_per_tick_used / full_tick_budget.max(1e-6)) * tile_weight,
-            }
-        }
-        Ruleset::OpenFront => {
-            let large_attacker_bonus = large_territory_bonus(attacker_virtual_tiles, LARGE_ATTACKER_DEPTH);
-            let large_defender_bonus = large_territory_bonus(defender_virtual_tiles, LARGE_DEFENDER_DEPTH);
-            let large_attacker_speed = large_territory_bonus(attacker_virtual_tiles, LARGE_ATTACKER_SPEED_DEPTH);
-
-            let full_attacker_loss = mag
-                * traitor_loss_mod
-                * within(troop_ratio, CHEAPEST_TROOP_RATIO, 2.0)
-                * (ATTACKER_LOSS_BASE * large_attacker_bonus * large_defender_bonus
-                    + ATTACKER_LOSS_PER_DENSITY * defender_troop_loss_full);
-
-            let speed_cost =
-                (within(troop_ratio, 0.82, 7.5) * within(troop_ratio / 20.0, 1.0, 50.0))
-                    / SPEED_COST_DIVISOR;
-
-            let full_tick_fraction = (speed_cost
-                * tile_cost
-                * large_attacker_speed
-                * large_defender_bonus
-                * traitor_speed_mod)
-                / virtual_border;
-
-            AttackOutcome {
-                attacker_troop_loss: (full_attacker_loss * tile_weight) / inp.attacker_efficiency_mult.max(0.1),
-                defender_troop_loss,
-                tick_fraction: full_tick_fraction * tile_weight,
-            }
-        }
+    AttackOutcome {
+        attacker_troop_loss: (full_attacker_loss * tile_weight) / inp.attacker_efficiency_mult.max(0.1),
+        defender_troop_loss,
+        tick_fraction: full_tick_fraction * tile_weight,
     }
 }
 
 pub fn trade_ship_gold(
-    ruleset: Ruleset,
+    _ruleset: Ruleset,
     virtual_dist: f64,
-    owner_port_levels: u32,
+    _owner_port_levels: u32,
     gold_mult: f64,
 ) -> u64 {
-    match ruleset {
-        Ruleset::FrontWars => {
-            let base = (50_000.0 + 100.0 * virtual_dist).floor();
-            let mut mult = 1.0;
-            let mut p = 1.0;
-            for _ in 0..owner_port_levels {
-                mult += 0.25 * p;
-                p *= 0.9;
-            }
-            (base * mult * gold_mult).floor() as u64
-        }
-        Ruleset::OpenFront => {
-            let debuff = 300.0;
-            let base = 75_000.0 / (1.0 + (-0.03 * (virtual_dist - debuff)).exp()) + 50.0 * virtual_dist;
-            (base * gold_mult).floor() as u64
-        }
-    }
+    // Exact `@openfront/engine` EngineConfig.ts tradeShipGold (identical for OpenFront & FRONTWARS_RULES=1!)
+    let debuff = 300.0;
+    let base = 75_000.0 / (1.0 + (-0.03 * (virtual_dist - debuff)).exp()) + 50.0 * virtual_dist;
+    (base * gold_mult).floor() as u64
 }
 
 pub fn small_economy_spawn_boost(levels: u32) -> f64 {
@@ -421,32 +362,20 @@ pub fn small_economy_spawn_boost(levels: u32) -> f64 {
 }
 
 pub fn trade_ship_spawn_rate(
-    ruleset: Ruleset,
+    _ruleset: Ruleset,
     num_trade_ships: u32,
     rejections: u16,
     player_port_levels: u32,
 ) -> u32 {
-    match ruleset {
-        Ruleset::FrontWars => {
-            if num_trade_ships < 20 {
-                5
-            } else if num_trade_ships <= 150 {
-                (((num_trade_ships - 20) as f64).powf(0.85) + 5.0).floor() as u32
-            } else {
-                1_000_000
-            }
-        }
-        Ruleset::OpenFront => {
-            let n = num_trade_ships as f64;
-            let damping = 1.0 - sigmoid(n, std::f64::consts::LN_2 / 50.0, 330.0);
-            let plateau = 0.25 * (1.0 - sigmoid(n, std::f64::consts::LN_2 / 100.0, 800.0));
-            let sat = damping.max(plateau).max(1e-6);
-            let rej_mod = 1.0 / ((rejections as f64) + 1.0);
-            let boost = small_economy_spawn_boost(player_port_levels);
-            let base = 100.0 / (boost * boost);
-            ((base * rej_mod) / sat).floor().max(1.0) as u32
-        }
-    }
+    // Exact `@openfront/engine` tradeShipSpawnRate (identical for OpenFront & FRONTWARS_RULES=1!)
+    let n = num_trade_ships as f64;
+    let damping = 1.0 - sigmoid(n, std::f64::consts::LN_2 / 50.0, 330.0);
+    let plateau = 0.25 * (1.0 - sigmoid(n, std::f64::consts::LN_2 / 100.0, 800.0));
+    let sat = damping.max(plateau).max(1e-6);
+    let rej_mod = 1.0 / ((rejections as f64) + 1.0);
+    let boost = small_economy_spawn_boost(player_port_levels);
+    let base = 100.0 / (boost * boost);
+    ((base * rej_mod) / sat).floor().max(1.0) as u32
 }
 
 pub fn openfront_train_saturation(num_train_units: u32) -> f64 {
@@ -457,38 +386,25 @@ pub fn openfront_train_saturation(num_train_units: u32) -> f64 {
 }
 
 pub fn train_gold(
-    ruleset: Ruleset,
-    station_type: UnitType,
+    _ruleset: Ruleset,
+    _station_type: UnitType,
     is_self: bool,
     is_ally: bool,
-    station_level: u16,
+    _station_level: u16,
     stops_visited: u32,
     gold_mult: f64,
 ) -> u64 {
-    match ruleset {
-        Ruleset::FrontWars => {
-            let base = if is_ally { 100_000.0 } else { 25_000.0 };
-            // FrontWars FactoryStopHandler pays flat trainGold; City & Port scale by (level + 1)
-            let lvl_mult = if station_type == UnitType::Factory {
-                1.0
-            } else {
-                (station_level as f64) + 1.0
-            };
-            (base * lvl_mult * gold_mult).floor() as u64
-        }
-        Ruleset::OpenFront => {
-            let base = if is_ally {
-                35_000.0
-            } else if is_self {
-                10_000.0
-            } else {
-                25_000.0
-            };
-            let extra = stops_visited.saturating_sub(9) as f64;
-            let g = (base - extra * 5_000.0).max(5_000.0);
-            (g * gold_mult).floor() as u64
-        }
-    }
+    // Exact `@openfront/engine` trainGold (identical for OpenFront & FRONTWARS_RULES=1!)
+    let base = if is_ally {
+        35_000.0
+    } else if is_self {
+        10_000.0
+    } else {
+        25_000.0
+    };
+    let extra = stops_visited.saturating_sub(9) as f64;
+    let g = (base - extra * 5_000.0).max(5_000.0);
+    (g * gold_mult).floor() as u64
 }
 
 pub fn nuke_magnitudes_full(ut: UnitType) -> (f64, f64) {
@@ -500,18 +416,13 @@ pub fn nuke_magnitudes_full(ut: UnitType) -> (f64, f64) {
     }
 }
 
-pub fn nuke_speed_full(ruleset: Ruleset, ut: UnitType) -> f64 {
-    match ruleset {
-        Ruleset::FrontWars => match ut {
-            UnitType::MIRVWarhead => 17.0,
-            _ => 6.0,
-        },
-        Ruleset::OpenFront => match ut {
-            UnitType::AtomBomb | UnitType::HydrogenBomb => 10.0,
-            UnitType::MIRV => 15.0,
-            UnitType::MIRVWarhead => 22.0,
-            _ => 10.0,
-        },
+pub fn nuke_speed_full(_ruleset: Ruleset, ut: UnitType) -> f64 {
+    // Exact `@openfront/engine` EngineConfig.ts:702-712 (identical for OpenFront & FRONTWARS_RULES=1!)
+    match ut {
+        UnitType::AtomBomb | UnitType::HydrogenBomb => 10.0,
+        UnitType::MIRV => 15.0,
+        UnitType::MIRVWarhead => 22.0,
+        _ => 10.0,
     }
 }
 
@@ -589,31 +500,16 @@ pub fn dynamic_sam_range_full(ruleset: Ruleset, s: &StructureUnit, tick_now: Tic
     }
 }
 
-pub fn sam_hit_chance(ruleset: Ruleset, nuke_type: UnitType) -> f64 {
-    match ruleset {
-        Ruleset::OpenFront => 1.0,
-        Ruleset::FrontWars => match nuke_type {
-            UnitType::AtomBomb => 1.0,
-            UnitType::HydrogenBomb => 0.8,
-            UnitType::MIRVWarhead => 0.5,
-            _ => 1.0,
-        },
-    }
+pub fn sam_hit_chance(_ruleset: Ruleset, _nuke_type: UnitType) -> f64 {
+    // Exact `@openfront/engine`: 100% interception hit rate (identical for OpenFront & FRONTWARS_RULES=1!)
+    1.0
 }
 
-pub fn conquer_gold_amount(ruleset: Ruleset, conquered: &PlayerState) -> u64 {
-    match ruleset {
-        Ruleset::FrontWars => conquered.gold,
-        Ruleset::OpenFront => {
-            if conquered.player_type == PlayerType::Human {
-                if conquered.attacks_sent == 0 {
-                    0
-                } else {
-                    conquered.gold / 2
-                }
-            } else {
-                conquered.gold
-            }
-        }
+pub fn conquer_gold_amount(_ruleset: Ruleset, conquered: &PlayerState) -> u64 {
+    // Exact `@openfront/engine` EngineConfig.ts:442-451 (Bot/Nation=100%, Human=50%!)
+    if conquered.player_type == PlayerType::Human {
+        conquered.gold / 2
+    } else {
+        conquered.gold
     }
 }

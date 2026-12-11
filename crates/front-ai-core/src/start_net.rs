@@ -374,6 +374,19 @@ pub fn extract_start_features(
         }
     }
 
+    // Hard minimum-distance guard: never spawn directly on top of another Nation/Human (< min_d = 30 full tiles,
+    // i.e. f[10] < 0.25) whenever at least one uncrowded valid candidate exists on the map!
+    let has_uncrowded = (0..out_idx).any(|i| {
+        candidate_valid[i] && candidate_local[i * START_LOCAL_DIM + 10] >= 0.25
+    });
+    if has_uncrowded {
+        for i in 0..out_idx {
+            if candidate_valid[i] && candidate_local[i * START_LOCAL_DIM + 10] < 0.25 {
+                candidate_valid[i] = false;
+            }
+        }
+    }
+
     StartFeatures {
         map_grid,
         candidate_tiles,

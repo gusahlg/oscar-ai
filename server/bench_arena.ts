@@ -143,7 +143,7 @@ async function runArenaGame(
           const sp = s.bridge.shouldQuerySpawn(game, me, tick);
           shouldQuery = sp.query;
           forceSpawn = sp.forcePick;
-        } else if ((tick + i) % opts.decisionTicks === 0) {
+        } else if (s.bridge.consumeFirstPostSpawnQuery(game) || (tick + i) % opts.decisionTicks === 0) {
           shouldQuery = true;
         }
         if (!shouldQuery) continue;

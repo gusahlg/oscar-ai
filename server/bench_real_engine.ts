@@ -220,7 +220,7 @@ async function runOneGame(sc: Scenario, opts: ReturnType<typeof parseArgs>): Pro
         const sp = bridge.shouldQuerySpawn(game, me, tick);
         shouldQuery = sp.query;
         forceSpawn = sp.forcePick;
-      } else if (tick % opts.decisionTicks === 0) {
+      } else if (bridge.consumeFirstPostSpawnQuery(game) || tick % opts.decisionTicks === 0) {
         shouldQuery = true;
       }
 

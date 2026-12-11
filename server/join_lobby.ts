@@ -149,7 +149,8 @@ async function main() {
       if (!sp.query) return;
       forceSpawnPick = sp.forcePick;
     } else {
-      if (tick - lastDecisionTick < opts.decisionTicks) return;
+      const firstTick = bridge.consumeFirstPostSpawnQuery(game);
+      if (!firstTick && tick - lastDecisionTick < opts.decisionTicks) return;
       if (!me || !me.isAlive()) return;
       lastDecisionTick = tick;
     }

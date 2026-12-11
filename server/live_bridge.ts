@@ -257,7 +257,9 @@ export class LiveBridgeSession {
   private prevGold = new Map<string, bigint>();
   private earnedGold = new Map<string, bigint>();
   private recheckedMidSpawn = false;
+  private recheckedFinalSpawn = false;
   private lastSpawnQueryTick = -100;
+  private queriedFirstPostSpawn = false;
   private pendingSpends: PendingSpend[] = [];
   public stats: BridgeStats = {
     validated: 0,
@@ -274,7 +276,9 @@ export class LiveBridgeSession {
     this.prevGold.clear();
     this.earnedGold.clear();
     this.recheckedMidSpawn = false;
+    this.recheckedFinalSpawn = false;
     this.lastSpawnQueryTick = -100;
+    this.queriedFirstPostSpawn = false;
     this.pendingSpends = [];
     this.stats = { validated: 0, snapped: 0, dropped: 0, droppedReasons: {} };
   }
@@ -328,10 +332,18 @@ export class LiveBridgeSession {
       }
       return { query: false, forcePick: false };
     }
-    // Late-spawn crowding recheck (~1.4s before spawn phase closes, after ~90% of Nation hopping finishes!)
+    // Two-stage late-spawn crowding guard (~1.4s and ~0.5s before spawn phase closes, after Nation hopping finishes!)
     const lateTick = Math.max(15, spawnTurns - 14);
-    if (!this.recheckedMidSpawn && spawnTurns >= 30 && tick >= lateTick && tick < spawnTurns - 5) {
-      this.recheckedMidSpawn = true;
+    const finalTick = Math.max(18, spawnTurns - 5);
+    const runRecheck =
+      (!this.recheckedMidSpawn && spawnTurns >= 30 && tick >= lateTick && tick < finalTick) ||
+      (!this.recheckedFinalSpawn && spawnTurns >= 25 && tick >= finalTick && tick < spawnTurns - 1);
+    if (runRecheck) {
+      if (tick >= finalTick) {
+        this.recheckedFinalSpawn = true;
+      } else {
+        this.recheckedMidSpawn = true;
+      }
       // Only re-query if a Nation/Human hopped close to our current spawn tile (avoids needless jump off a strong spawn!)
       const myTile = me?.spawnTile?.();
       let crowded = false;
@@ -339,7 +351,7 @@ export class LiveBridgeSession {
         const w = game.map().width();
         const mx = myTile % w;
         const my = (myTile / w) | 0;
-        const nearR = Math.max(24, Math.floor(w * 0.045));
+        const nearR = Math.max(28, Math.floor(w * 0.045));
         const nearR2 = nearR * nearR;
         for (const p of game.players()) {
           if (p === me || !p.hasSpawned() || p.type() === PlayerType.Bot) continue;
@@ -359,6 +371,13 @@ export class LiveBridgeSession {
       }
     }
     return { query: false, forcePick: false };
+  }
+
+  /** Returns true ONCE on the very first tick after spawn phase ends so OscarAI fires its tick-0 opening wave immediately! */
+  consumeFirstPostSpawnQuery(game: any): boolean {
+    if (game.inSpawnPhase() || this.queriedFirstPostSpawn) return false;
+    this.queriedFirstPostSpawn = true;
+    return true;
   }
 
   buildStateMessage(
