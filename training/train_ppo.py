@@ -585,7 +585,10 @@ def main() -> None:
             if "optimizer" in ckpt:
                 optimizer.load_state_dict(ckpt["optimizer"])
             if "critic_opt" in ckpt:
-                critic_opt.load_state_dict(ckpt["critic_opt"])
+                try:
+                    critic_opt.load_state_dict(ckpt["critic_opt"])
+                except ValueError:
+                    pass
             if "cur_stage" in ckpt:
                 cur_stage = max(0, min(int(ckpt["cur_stage"]), len(curriculum) - 1))
                 tier, buff, label, _, _, _ = curriculum[cur_stage]
