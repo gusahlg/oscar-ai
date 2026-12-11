@@ -227,6 +227,14 @@ export interface BridgeStats {
   droppedReasons: Record<string, number>;
 }
 
+interface PendingSpend {
+  expiresAt: number;
+  gold: bigint;
+  isNuke: boolean;
+  prevUnits: number;
+  prevSiloCd: number;
+}
+
 export class LiveBridgeSession {
   private dirtyTiles = new Map<number, number>();
   private needsFullSync = true;
@@ -236,6 +244,7 @@ export class LiveBridgeSession {
   private earnedGold = new Map<string, bigint>();
   private recheckedMidSpawn = false;
   private lastSpawnQueryTick = -100;
+  private pendingSpends: PendingSpend[] = [];
   public stats: BridgeStats = {
     validated: 0,
     snapped: 0,
@@ -252,6 +261,7 @@ export class LiveBridgeSession {
     this.earnedGold.clear();
     this.recheckedMidSpawn = false;
     this.lastSpawnQueryTick = -100;
+    this.pendingSpends = [];
     this.stats = { validated: 0, snapped: 0, dropped: 0, droppedReasons: {} };
   }
 
@@ -605,7 +615,41 @@ export class LiveBridgeSession {
     if (!Array.isArray(wireIntents) || wireIntents.length === 0) return out;
 
     const inSpawn = game.inSpawnPhase();
-    let remainingGold = me ? BigInt(me.gold()) : 0n;
+    const curTick: number = game.ticks?.() ?? 0;
+
+    // Count canonical units & silo cooldowns so we can settle in-flight WebSocket / deferred NukeExecution spends!
+    // (In @openfront/engine, ConstructionExecution defers Nuke gold & silo cooldown to NukeExecution on the next tick,
+    //  so over live WebSocket RTT a nuke/build sent on tick T may not yet be deducted at tick T+4.)
+    let curUnitTotal = 0;
+    let curSiloCd = 0;
+    let readySilos = 0;
+    if (me) {
+      try {
+        for (const u of me.units()) {
+          curUnitTotal += u.level?.() ?? 1;
+          if (u.type() === UnitType.MissileSilo && u.isActive() && !u.isUnderConstruction()) {
+            const qLen = u.missileTimerQueue?.()?.length ?? 0;
+            const cd = qLen > 0 ? qLen : u.isInCooldown?.() ? 1 : 0;
+            curSiloCd += cd;
+            if (!u.isInCooldown?.()) readySilos++;
+          }
+        }
+      } catch {}
+    }
+    this.pendingSpends = this.pendingSpends.filter((ps) => {
+      if (curTick >= ps.expiresAt) return false;
+      if (ps.isNuke && curSiloCd > ps.prevSiloCd) return false;
+      if (!ps.isNuke && curUnitTotal > ps.prevUnits) return false;
+      return true;
+    });
+    let reservedGold = 0n;
+    let pendingNukes = 0;
+    for (const ps of this.pendingSpends) {
+      reservedGold += ps.gold;
+      if (ps.isNuke) pendingNukes++;
+    }
+    const rawGold = me ? BigInt(me.gold()) : 0n;
+    let remainingGold = rawGold > reservedGold ? rawGold - reservedGold : 0n;
     let remainingTroops = me ? Math.floor(Number(me.troops())) : 0;
     let pendingBoats = 0;
     const brokenThisBatch = new Set<string>();
@@ -613,6 +657,18 @@ export class LiveBridgeSession {
     const pendingOutgoingAllies = new Set<string>(
       me ? (me.outgoingAllianceRequests?.() ?? []).map((r: any) => r.recipient().id()) : [],
     );
+
+    const trackSpend = (cost: bigint, isNuke: boolean) => {
+      remainingGold = remainingGold > cost ? remainingGold - cost : 0n;
+      if (isNuke) pendingNukes++;
+      this.pendingSpends.push({
+        expiresAt: curTick + (isNuke ? 10 : 6),
+        gold: cost,
+        isNuke,
+        prevUnits: curUnitTotal,
+        prevSiloCd: curSiloCd,
+      });
+    };
 
     const unitCost = (ut: UnitType): bigint => {
       if (!me) return 0n;
@@ -712,13 +768,18 @@ export class LiveBridgeSession {
               continue;
             }
             if (waterTile !== wi.tile) this.stats.snapped++;
-            remainingGold -= cost;
+            trackSpend(cost, false);
             this.stats.validated++;
             out.push({ type: "build_unit", unit: UnitType.Warship, tile: waterTile });
           } else if (NUKE_TYPES.has(ut)) {
             // CRITICAL: `canBuild(Nuke, targetTile)` returns launch Silo tile, while intent MUST pass `targetTile`!
+            // Also guard against in-flight nuke intents whose Silo cooldown & gold haven't settled yet.
             if (game.isSpawnImmunityActive?.() || !game.isValidRef(wi.tile)) {
               this.recordDrop(`build_nuke_invalid:${ut}`);
+              continue;
+            }
+            if (readySilos <= pendingNukes) {
+              this.recordDrop(`build_nuke_silo_busy:${ut}`);
               continue;
             }
             const tgtOwner = game.owner(wi.tile);
@@ -730,7 +791,7 @@ export class LiveBridgeSession {
               this.recordDrop(`build_nuke_cannot:${ut}`);
               continue;
             }
-            remainingGold -= cost;
+            trackSpend(cost, true);
             this.stats.validated++;
             out.push({ type: "build_unit", unit: ut, tile: wi.tile });
           } else if (STRUCTURE_TYPES.has(ut)) {
@@ -738,14 +799,14 @@ export class LiveBridgeSession {
             const buildTile = snapValidStructureTile(game, me, ut, wi.tile);
             if (buildTile !== null) {
               if (buildTile !== wi.tile) this.stats.snapped++;
-              remainingGold -= cost;
+              trackSpend(cost, false);
               this.stats.validated++;
               out.push({ type: "build_unit", unit: ut, tile: buildTile });
             } else if (UPGRADABLE_TYPES.has(ut)) {
               // Territory too compact for 15px spacing -> upgrade an existing ready structure instead of wasting the turn!
               const upgUnit = findBestCanonicalUpgrade(me, ut);
               if (upgUnit) {
-                remainingGold -= cost;
+                trackSpend(cost, false);
                 this.stats.snapped++;
                 this.stats.validated++;
                 out.push({ type: "upgrade_structure", unit: ut, unitId: upgUnit.id() });
@@ -781,7 +842,7 @@ export class LiveBridgeSession {
             this.recordDrop(`upg_invalid:${ut}`);
             continue;
           }
-          remainingGold -= cost;
+          trackSpend(cost, false);
           this.stats.validated++;
           out.push({ type: "upgrade_structure", unit: ut, unitId: unit.id() });
           break;

@@ -57,6 +57,7 @@ interface ActiveAi {
 
 const args = parseArgs();
 let dynamicPublicUrl = args.publicUrl;
+let autoJoinCount = 0; // Optional 0..4: automatically spawn N Oscar-AI bots whenever a private lobby is created
 const activeAis = new Map<number, ActiveAi>();
 let nextAiId = 1;
 let lastLobbyCode = "";
@@ -220,10 +221,70 @@ function stopAllAis(id?: number): number {
   return stopped;
 }
 
+/**
+ * Strip third-party ad networks, anti-adblock scripts, trackers, and official-server calls
+ * from the self-hosted HTML shell so Create Lobby works offline on the first click with ZERO ads.
+ */
+function sanitizeLocalHtml(html: string, ruleset: "frontwars" | "openfront"): string {
+  let out = html;
+  // Remove obfuscated AdShield anti-adblock injector
+  out = out.replace(/<script\s+id="HgWESkOz"[\s\S]*?<\/script>/gi, "");
+  // Remove third-party ad/SDK/analytics loaders (Playwire RAMP, CrazyGames, Google Tag Manager, CF Beacon)
+  out = out.replace(
+    /<script[^>]*>[\s\S]*?(?:cdn\.intergient\.com\/|sdk\.crazygames\.com\/|googletagmanager\.com\/gtag|cloudflareinsights\.com\/beacon)[\s\S]*?<\/script>/gi,
+    "",
+  );
+  // Pre-boot local offline shim + FrontWars rules flag + zero-ad CSS (runs BEFORE client bundle!)
+  const fwFlag = ruleset === "frontwars" ? "globalThis.__FRONTWARS_RULES__=true;" : "";
+  const localHead = `
+<script>
+${fwFlag}
+(function(){
+  try { localStorage.setItem("apiHost", window.location.origin + "/oscar-api"); } catch (e) {}
+  window.adsEnabled = false;
+  window.__onPoki = true;
+  window.__loadThirdPartyScript = function() {};
+  window.ramp = {
+    que: [],
+    passiveMode: true,
+    setUserProfile: function() {},
+    addUnits: function() { return Promise.resolve(); },
+    displayUnits: function() {},
+    destroyUnits: function() { return Promise.resolve(); },
+    changePath: function() { return Promise.resolve(); }
+  };
+  window.googletag = window.googletag || { cmd: [], pubads: function() { return { set: function() {} }; } };
+  window.gtag = function() {};
+})();
+</script>
+<style id="oscar-adfree-css">
+  :root { --top-ad-height: 0px !important; --top-ad-pad: 0px !important; }
+  homepage-promos, in-game-promo, featured-stream, marketing-consent-toast,
+  purchase-nudge-modal, jj-pack-modal, .ad, [id^="pw-"], #adBanner,
+  #celtra-skin-container-top, .fc-consent-root, .fc-ccpa-root, .fc-dns-link,
+  ins.adsbygoogle { display: none !important; visibility: hidden !important; height: 0 !important; }
+</style>`;
+  if (out.includes("<head>")) {
+    out = out.replace("<head>", `<head>${localHead}`);
+  } else {
+    out = localHead + out;
+  }
+  const widget = buildWidgetScript(ruleset);
+  if (out.includes("</body>")) {
+    out = out.replace("</body>", `${widget}</body>`);
+  } else {
+    out += widget;
+  }
+  return out;
+}
+
 /** Sleek, non-intrusive floating in-browser Oscar-AI widget injected cleanly into the SPA shell. */
 function buildWidgetScript(ruleset: "frontwars" | "openfront"): string {
   const fwFlag = ruleset === "frontwars" ? "window.__FRONTWARS_RULES__ = true;" : "";
-  const rulesLabel = ruleset === "frontwars" ? "FrontWars Rules (72%)" : "OpenFrontIO v35 Rules";
+  const rulesLabel =
+    ruleset === "frontwars"
+      ? "FrontWars Rules (72%) • Ad-Free Local"
+      : "OpenFrontIO v35 Rules • Ad-Free Local";
   return `
 <script>
 ${fwFlag}
@@ -253,7 +314,7 @@ ${fwFlag}
     pill.style.cssText = "background:linear-gradient(135deg,#0f172a,#1e293b);color:#38bdf8;border:1px solid #38bdf8;border-radius:999px;padding:7px 14px;font-weight:700;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,0.45);display:flex;align-items:center;gap:6px;";
 
     const panel = document.createElement("div");
-    panel.style.cssText = "display:none;width:290px;background:rgba(15,23,42,0.95);backdrop-filter:blur(10px);border:1px solid rgba(56,189,248,0.45);border-radius:12px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,0.6);margin-bottom:8px;";
+    panel.style.cssText = "display:none;width:300px;background:rgba(15,23,42,0.95);backdrop-filter:blur(10px);border:1px solid rgba(56,189,248,0.45);border-radius:12px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,0.6);margin-bottom:8px;";
     panel.innerHTML = \`
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
         <div>
@@ -270,11 +331,21 @@ ${fwFlag}
         <button id="oscar-add1" style="flex:1;background:#0284c7;color:#fff;border:none;border-radius:7px;padding:7px 8px;font-weight:700;cursor:pointer;">+ Add Oscar-AI</button>
         <button id="oscar-add3" style="background:#0f766e;color:#fff;border:none;border-radius:7px;padding:7px 10px;font-weight:700;cursor:pointer;">+3 AIs</button>
       </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;background:rgba(2,6,23,0.6);border:1px solid #1e293b;border-radius:7px;padding:5px 8px;">
+        <span style="font-size:11px;color:#cbd5e1;">Auto-add on Create Lobby:</span>
+        <select id="oscar-autojoin" style="background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:5px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;">
+          <option value="0">Off</option>
+          <option value="1">1 AI</option>
+          <option value="2">2 AIs</option>
+          <option value="3">3 AIs</option>
+          <option value="4">4 AIs</option>
+        </select>
+      </div>
       <div style="display:flex;gap:6px;margin-bottom:8px;">
         <button id="oscar-copy" style="flex:1;background:#334155;color:#f8fafc;border:none;border-radius:7px;padding:6px 8px;font-weight:600;cursor:pointer;font-size:12px;">📋 Copy Friend Link</button>
         <button id="oscar-stop" style="background:#7f1d1d;color:#fecaca;border:none;border-radius:7px;padding:6px 10px;font-weight:600;cursor:pointer;font-size:12px;">Stop</button>
       </div>
-      <div id="oscar-status" style="font-size:11px;color:#94a3b8;max-height:90px;overflow:auto;line-height:1.4;"></div>
+      <div id="oscar-status" style="font-size:11px;color:#94a3b8;max-height:95px;overflow:auto;line-height:1.4;"></div>
     \`;
 
     root.appendChild(panel);
@@ -283,6 +354,7 @@ ${fwFlag}
 
     const codeInput = panel.querySelector("#oscar-code");
     const statusEl = panel.querySelector("#oscar-status");
+    const autoJoinSel = panel.querySelector("#oscar-autojoin");
     let open = false;
     let latestLobbyPath = "";
     let serverPublicUrl = "";
@@ -294,6 +366,15 @@ ${fwFlag}
     }
     pill.onclick = () => setOpen(!open);
     panel.querySelector("#oscar-close").onclick = () => setOpen(false);
+    autoJoinSel.onchange = async () => {
+      try {
+        await fetch("/oscar-ai/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ autoJoinCount: Number(autoJoinSel.value) || 0 }),
+        });
+      } catch (e) {}
+    };
 
     async function stopSingleAi(id) {
       try {
@@ -314,6 +395,9 @@ ${fwFlag}
         const detected = urlCode || data.lastLobbyCode || "";
         latestLobbyPath = data.lastLobbyPath || (urlCode ? window.location.pathname : "");
         serverPublicUrl = (data.publicUrl || "").replace(/\\/+$/, "");
+        if (typeof data.autoJoinCount === "number" && !autoJoinSel.matches(":focus")) {
+          autoJoinSel.value = String(data.autoJoinCount);
+        }
         if (detected && !codeInput.matches(":focus")) {
           codeInput.value = detected;
         }
@@ -453,9 +537,67 @@ const server = http.createServer(async (req, res) => {
         lastLobbyCode,
         lastLobbyPath,
         publicUrl: dynamicPublicUrl,
+        autoJoinCount,
         activeAIs: [...activeAis.values()].map(({ proc: _p, ...rest }) => rest),
       }),
     );
+    return;
+  }
+  if (pathname === "/oscar-ai/config" && req.method === "POST") {
+    try {
+      const body = await readJsonBody(req);
+      if (typeof body.autoJoinCount === "number") {
+        autoJoinCount = Math.max(0, Math.min(4, Math.floor(body.autoJoinCount)));
+        console.log(`[gateway] Set autoJoinCount=${autoJoinCount}`);
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, autoJoinCount }));
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid json" }));
+    }
+    return;
+  }
+  // Local offline-first stub for OpenFront's account/cluster API (`/oscar-api/*`),
+  // preventing the client from ever hitting `localhost:8787` or official `api.openfront.io` servers!
+  if (pathname.startsWith("/oscar-api/")) {
+    const sub = pathname.slice("/oscar-api".length);
+    const cors = {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    };
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, cors);
+      res.end();
+      return;
+    }
+    if (sub === "/cluster.json") {
+      // Returning HTTP 404 (< 500) explicitly tells ServerList.ts that the local backend is reachable
+      // while keeping routing cleanly in same-origin fallback mode (zero "can't reach OpenFront servers"!).
+      res.writeHead(404, cors);
+      res.end(JSON.stringify({ error: "local_only_mode" }));
+      return;
+    }
+    if (sub === "/users/@me/experiments") {
+      res.writeHead(200, cors);
+      res.end(JSON.stringify({ experiments: {} }));
+      return;
+    }
+    if (sub.startsWith("/users/@me")) {
+      res.writeHead(401, cors);
+      res.end(JSON.stringify({ error: "local_guest_mode" }));
+      return;
+    }
+    if (sub.includes("leaderboard") || sub === "/scenarios") {
+      res.writeHead(200, cors);
+      res.end("[]");
+      return;
+    }
+    res.writeHead(200, cors);
+    res.end("{}");
     return;
   }
   if (pathname === "/oscar-ai/join" && req.method === "POST") {
@@ -571,6 +713,21 @@ const server = http.createServer(async (req, res) => {
                   if (a.status === "exited") activeAis.delete(aid);
                 }
                 console.log(`[gateway] Detected new private lobby: ${lastLobbyCode} (${lastLobbyPath})`);
+                // If Auto-Add is enabled, wait 900ms so the human host joins first, then auto-spawn Oscar-AI(s)!
+                if (autoJoinCount > 0) {
+                  const joinCode = lastLobbyCode;
+                  const nBots = autoJoinCount;
+                  setTimeout(() => {
+                    try {
+                      for (let i = 0; i < nBots; i++) {
+                        spawnOscarAi(joinCode);
+                      }
+                      console.log(`[gateway] Auto-added ${nBots} Oscar-AI bot(s) to lobby ${joinCode}`);
+                    } catch (e) {
+                      console.error(`[gateway] Auto-add error:`, e);
+                    }
+                  }, 900);
+                }
               }
             } catch {}
           }
@@ -578,19 +735,7 @@ const server = http.createServer(async (req, res) => {
             body = `globalThis.__FRONTWARS_RULES__=true;\n${body}`;
           }
           if (shouldBufferHtml) {
-            const widget = buildWidgetScript(args.ruleset);
-            const fwHead =
-              args.ruleset === "frontwars"
-                ? `<script>globalThis.__FRONTWARS_RULES__=true;</script>`
-                : "";
-            if (fwHead && body.includes("<head>")) {
-              body = body.replace("<head>", `<head>${fwHead}`);
-            }
-            if (body.includes("</body>")) {
-              body = body.replace("</body>", `${widget}</body>`);
-            } else {
-              body += widget;
-            }
+            body = sanitizeLocalHtml(body, args.ruleset);
           }
           const outHeaders = { ...proxyRes.headers };
           delete outHeaders["content-length"];
