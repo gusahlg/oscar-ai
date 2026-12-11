@@ -111,6 +111,10 @@ interface GameResult {
   warshipsBuilt: number;
   portsBuilt: number;
   citiesBuilt: number;
+  factoriesBuilt: number;
+  samsBuilt: number;
+  silosBuilt: number;
+  nukesBuilt: number;
   avgSyncMs: number;
   avgRustMs: number;
   oscarWarnings: Record<string, number>;
@@ -275,6 +279,14 @@ async function runOneGame(sc: Scenario, opts: ReturnType<typeof parseArgs>): Pro
       warshipsBuilt: me ? me.unitsConstructed(UnitType.Warship) : 0,
       portsBuilt: me ? me.unitsConstructed(UnitType.Port) : 0,
       citiesBuilt: me ? me.unitsConstructed(UnitType.City) : 0,
+      factoriesBuilt: me ? me.unitsConstructed(UnitType.Factory) : 0,
+      samsBuilt: me ? me.unitsConstructed(UnitType.SAMLauncher) : 0,
+      silosBuilt: me ? me.unitsConstructed(UnitType.MissileSilo) : 0,
+      nukesBuilt: me
+        ? me.unitsConstructed(UnitType.AtomBomb) +
+          me.unitsConstructed(UnitType.HydrogenBomb) +
+          me.unitsConstructed(UnitType.MIRV)
+        : 0,
       avgSyncMs: syncMsSum / Math.max(1, calls),
       avgRustMs: rustMsSum / Math.max(1, calls),
       oscarWarnings,
@@ -300,6 +312,10 @@ async function main() {
   let totalOscarWarnings = 0;
   let totalWarships = 0;
   let totalPorts = 0;
+  let totalFactories = 0;
+  let totalSams = 0;
+  let totalSilos = 0;
+  let totalNukes = 0;
 
   for (const sc of scenarios) {
     const r = await runOneGame(sc, opts);
@@ -308,13 +324,18 @@ async function main() {
     totalOscarWarnings += oscarWarnCount;
     totalWarships += r.warshipsBuilt;
     totalPorts += r.portsBuilt;
+    totalFactories += r.factoriesBuilt;
+    totalSams += r.samsBuilt;
+    totalSilos += r.silosBuilt;
+    totalNukes += r.nukesBuilt;
 
     const status = r.conquestWin ? "WIN(CONQ)" : r.rank1AtEnd ? "WIN(#1)  " : r.alive ? `RANK #${r.rank}  ` : "DEAD     ";
     const sizeLbl = sc.size === GameMapSize.Compact ? "C" : "N";
     console.log(
       `  ${sc.map.padEnd(12)} ${sizeLbl} ${String(sc.difficulty).padEnd(10)} | ${status} | ` +
         `land=${r.landPct.toFixed(1).padStart(5)}% t=${String(r.endTick).padStart(4)} | ` +
-        `C=${String(r.citiesBuilt).padStart(2)} P=${String(r.portsBuilt).padStart(2)} W=${String(r.warshipsBuilt).padStart(2)} | ` +
+        `C=${String(r.citiesBuilt).padStart(2)} F=${String(r.factoriesBuilt).padStart(2)} P=${String(r.portsBuilt).padStart(2)} ` +
+        `W=${String(r.warshipsBuilt).padStart(2)} SAM=${String(r.samsBuilt).padStart(2)} S=${r.silosBuilt} N=${r.nukesBuilt} | ` +
         `sync=${r.avgSyncMs.toFixed(2)}ms rust=${r.avgRustMs.toFixed(2)}ms | warn=${oscarWarnCount}`,
     );
     if (oscarWarnCount > 0) {
@@ -325,17 +346,19 @@ async function main() {
   const n = results.length;
   const conqWins = results.filter((r) => r.conquestWin).length;
   const rank1Wins = results.filter((r) => r.rank1AtEnd).length;
+  const aliveCount = results.filter((r) => r.alive).length;
   const avgLand = results.reduce((a, r) => a + r.landPct, 0) / n;
   const avgRank = results.reduce((a, r) => a + r.rank, 0) / n;
+  const avgEndTick = results.reduce((a, r) => a + r.endTick, 0) / n;
   const avgSync = results.reduce((a, r) => a + r.avgSyncMs, 0) / n;
   const avgRust = results.reduce((a, r) => a + r.avgRustMs, 0) / n;
 
   console.log("------------------------------------------------------------------------------------");
   console.log(
     `SUMMARY (${n} real @openfront/engine games): ` +
-      `Wins(#1/Conq)=${rank1Wins}/${n} (${((rank1Wins / n) * 100).toFixed(1)}%, conquest=${conqWins}/${n}) | ` +
-      `avgLand=${avgLand.toFixed(1)}% | avgRank=${avgRank.toFixed(2)} | ` +
-      `Ports=${totalPorts} Warships=${totalWarships} | ` +
+      `Wins(#1/Conq)=${rank1Wins}/${n} (${((rank1Wins / n) * 100).toFixed(1)}%, conquest=${conqWins}/${n}, alive=${aliveCount}/${n}) | ` +
+      `avgLand=${avgLand.toFixed(1)}% avgRank=${avgRank.toFixed(2)} avgT=${avgEndTick.toFixed(0)} | ` +
+      `Fac=${totalFactories} SAM=${totalSams} Silo=${totalSilos} Nuke=${totalNukes} Ports=${totalPorts} WS=${totalWarships} | ` +
       `avgSync=${avgSync.toFixed(2)}ms avgRust=${avgRust.toFixed(2)}ms | ` +
       `OscarWarnings=${totalOscarWarnings}`,
   );
