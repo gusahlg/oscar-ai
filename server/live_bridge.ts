@@ -930,10 +930,15 @@ function snapValidSpawnTile(game: any, preferred: number): number | null {
 }
 
 function snapValidWarshipWaterTile(game: any, me: any, preferred: number): number | null {
-  if (game.isValidRef(preferred) && game.isWater(preferred) && me.canBuild(UnitType.Warship, preferred) !== false) {
+  if (
+    game.isValidRef(preferred) &&
+    game.isWater(preferred) &&
+    !game.isShoreline?.(preferred) &&
+    me.canBuild(UnitType.Warship, preferred) !== false
+  ) {
     return preferred;
   }
-  // Search water tiles around our active ready Ports (distance 1..18) for an exact valid water patrol tile!
+  // Search open-water tiles around our active ready Ports (distance 1..18) for an exact valid patrol tile!
   const map = game.map();
   const w = map.width();
   const h = map.height();
@@ -955,30 +960,37 @@ function snapValidWarshipWaterTile(game: any, me: any, preferred: number): numbe
     });
   }
 
-  const radii = [8, 12, 5, 3, 16, 2, 1];
-  for (const port of ports) {
-    const pt = port.tile();
-    const px = pt % w;
-    const py = (pt / w) | 0;
-    for (const r of radii) {
-      const offsets: Array<[number, number]> = [
-        [r, 0], [-r, 0], [0, r], [0, -r],
-        [r, r], [r, -r], [-r, r], [-r, -r],
-      ];
-      for (const [dx, dy] of offsets) {
-        const nx = px + dx;
-        const ny = py + dy;
-        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
-        const wt = ny * w + nx;
-        if (game.isWater(wt) && me.canBuild(UnitType.Warship, wt) !== false) {
-          return wt;
+  const radii = [12, 16, 8, 5, 3, 2, 1];
+  for (const allowShore of [false, true]) {
+    for (const port of ports) {
+      const pt = port.tile();
+      const px = pt % w;
+      const py = (pt / w) | 0;
+      for (const r of radii) {
+        const offsets: Array<[number, number]> = [
+          [r, 0], [-r, 0], [0, r], [0, -r],
+          [r, r], [r, -r], [-r, r], [-r, -r],
+        ];
+        for (const [dx, dy] of offsets) {
+          const nx = px + dx;
+          const ny = py + dy;
+          if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+          const wt = ny * w + nx;
+          if (
+            game.isWater(wt) &&
+            (allowShore || !game.isShoreline?.(wt)) &&
+            me.canBuild(UnitType.Warship, wt) !== false
+          ) {
+            return wt;
+          }
         }
       }
-    }
-    // Immediate 4-neighbor fallback guaranteed adjacent to the shore port
-    for (const nb of game.neighbors(pt)) {
-      if (game.isWater(nb) && me.canBuild(UnitType.Warship, nb) !== false) {
-        return nb;
+      if (allowShore) {
+        for (const nb of game.neighbors(pt)) {
+          if (game.isWater(nb) && me.canBuild(UnitType.Warship, nb) !== false) {
+            return nb;
+          }
+        }
       }
     }
   }

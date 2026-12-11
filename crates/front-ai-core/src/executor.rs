@@ -444,6 +444,7 @@ pub fn execute_strategy_decision_with_state(
                                     continue;
                                 };
                                 let wc = sim.map.water_comp[wt as usize];
+                                let is_open_ocean = sim.map.is_ocean_shore(s.tile);
                                 let my_in_comp = my_ws_by_comp.get(&wc).copied().unwrap_or(0) as f64;
                                 let en_in_comp = enemy_ws_by_comp.get(&wc).copied().unwrap_or(0) as f64;
                                 let near_friendly = sim
@@ -455,7 +456,8 @@ pub fn execute_strategy_decision_with_state(
                                             && sim.map.dist_sq(w.tile, wt) <= near_r2
                                     })
                                     .count() as f64;
-                                let score = (if my_in_comp == 0.0 { 10.0 } else { 0.0 })
+                                let score = (if is_open_ocean { 20.0 } else { -20.0 })
+                                    + (if my_in_comp == 0.0 { 10.0 } else { 0.0 })
                                     + en_in_comp.min(4.0) * 3.5
                                     - my_in_comp * 3.0
                                     - near_friendly * 2.5;
