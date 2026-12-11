@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use front_ai_core::{
     execute_strategy_decision_with_state, extract_start_features_from_sim, AgentRuntimeState,
-    FrontAiAgent,
+    FrontAiAgent, SamplingConfig,
 };
 use front_sim::{
     Difficulty, GameAction, GameMap, GameSim, OpponentStyle, PlayerBuffs, PlayerId, PlayerType,
@@ -34,6 +34,21 @@ enum Command {
         strategy_weights: Option<PathBuf>,
         #[arg(long, default_value = "frontwars")]
         ruleset: String,
+        /// Force pure deterministic argmax (disables default AlphaStar min_p + temp sampling)
+        #[arg(long, default_value_t = false)]
+        greedy: bool,
+        #[arg(long)]
+        mil_temp: Option<f32>,
+        #[arg(long)]
+        ratio_temp: Option<f32>,
+        #[arg(long)]
+        econ_temp: Option<f32>,
+        #[arg(long)]
+        spc_temp: Option<f32>,
+        #[arg(long)]
+        min_p: Option<f32>,
+        #[arg(long)]
+        seed: Option<u64>,
     },
     /// Benchmark pure-Rust AI against Good / Expert / Buffed Expert opponents across maps
     Benchmark {
@@ -299,8 +314,15 @@ fn run_ipc_brain(
     start_weights: Option<PathBuf>,
     strategy_weights: Option<PathBuf>,
     ruleset_str: &str,
+    sampling: SamplingConfig,
+    seed: u64,
 ) -> Result<()> {
     let agent = FrontAiAgent::load(start_weights.as_deref(), strategy_weights.as_deref())?;
+    let mut rng = if seed != 0 {
+        ChaCha8Rng::seed_from_u64(seed)
+    } else {
+        ChaCha8Rng::from_entropy()
+    };
     let ruleset = if ruleset_str.eq_ignore_ascii_case("openfront") {
         Ruleset::OpenFront
     } else {
@@ -842,7 +864,11 @@ fn run_ipc_brain(
                     }
                 } else if let Some(pid) = my_sim_id {
                     if sim.players[pid as usize].alive {
-                        let (obs, mut dec) = agent.decide_with_state(sim, pid, &mut agent_state);
+                        let (obs, mut dec) = if sampling.is_greedy() {
+                            agent.decide_with_state(sim, pid, &mut agent_state)
+                        } else {
+                            agent.decide_with_sampling(sim, pid, &mut agent_state, sampling, &mut rng)
+                        };
 
                         // Live anti-self-imprisonment & alliance-cap discipline:
                         // 1) Never allow concurrent active+outgoing alliances to box us in (cap at 1 in crowded Nation lobbies, 2 in small FFA).
@@ -1109,7 +1135,39 @@ fn main() -> Result<()> {
             start_weights,
             strategy_weights,
             ruleset,
-        } => run_ipc_brain(start_weights, strategy_weights, &ruleset),
+            greedy,
+            mil_temp,
+            ratio_temp,
+            econ_temp,
+            spc_temp,
+            min_p,
+            seed,
+        } => {
+            let env_f32 = |k: &str, def: f32| -> f32 {
+                std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(def)
+            };
+            let env_u64 = |k: &str, def: u64| -> u64 {
+                std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(def)
+            };
+            let base = if greedy {
+                SamplingConfig::greedy()
+            } else {
+                SamplingConfig::alphastar()
+            };
+            run_ipc_brain(
+                start_weights,
+                strategy_weights,
+                &ruleset,
+                SamplingConfig {
+                    mil_temp: mil_temp.unwrap_or_else(|| env_f32("OSCAR_MIL_TEMP", base.mil_temp)),
+                    ratio_temp: ratio_temp.unwrap_or_else(|| env_f32("OSCAR_RATIO_TEMP", base.ratio_temp)),
+                    econ_temp: econ_temp.unwrap_or_else(|| env_f32("OSCAR_ECON_TEMP", base.econ_temp)),
+                    spc_temp: spc_temp.unwrap_or_else(|| env_f32("OSCAR_SPC_TEMP", base.spc_temp)),
+                    min_p: min_p.unwrap_or_else(|| env_f32("OSCAR_MIN_P", base.min_p)),
+                },
+                seed.unwrap_or_else(|| env_u64("OSCAR_SEED", 0)),
+            )
+        }
         Command::Benchmark {
             map_dirs,
             variant,

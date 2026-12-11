@@ -16,6 +16,46 @@ pub struct StrategyDecision {
     pub value: f32,
 }
 
+/// Per-head temperature + `min_p` nucleus pruning config for inference (AlphaStar-style).
+/// Set any head's temp to `0.0` for exact greedy `argmax`.
+#[derive(Debug, Clone, Copy)]
+pub struct SamplingConfig {
+    pub mil_temp: f32,
+    pub ratio_temp: f32,
+    pub econ_temp: f32,
+    pub spc_temp: f32,
+    pub min_p: f32,
+}
+
+impl SamplingConfig {
+    pub const fn greedy() -> Self {
+        Self {
+            mil_temp: 0.0,
+            ratio_temp: 0.0,
+            econ_temp: 0.0,
+            spc_temp: 0.0,
+            min_p: 0.0,
+        }
+    }
+
+    pub const fn alphastar() -> Self {
+        Self {
+            mil_temp: 0.65,
+            ratio_temp: 0.0,
+            econ_temp: 0.85,
+            spc_temp: 0.85,
+            min_p: 0.025,
+        }
+    }
+
+    pub fn is_greedy(&self) -> bool {
+        self.mil_temp <= 1e-4
+            && self.ratio_temp <= 1e-4
+            && self.econ_temp <= 1e-4
+            && self.spc_temp <= 1e-4
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StrategyOutput {
     pub mil_logits: Vec<f32>,
@@ -877,6 +917,29 @@ impl StrategyNetV6 {
         }
     }
 
+    fn select_with_config(
+        &self,
+        obs: &StrategyObs,
+        cfg: SamplingConfig,
+        rng: &mut impl Rng,
+    ) -> StrategyDecision {
+        let (actor_h, ent, mil_logits, econ_logits, special_logits, _) =
+            self.encode_backbone(obs, false);
+        let mil = sample_masked_minp(&mil_logits, &obs.mil_mask, cfg.mil_temp, cfg.min_p, rng);
+        let ratio_logits = self.ratio_logits_for(&actor_h, &ent, obs, mil);
+        let r_mask = ratio_mask_for_mil(mil, obs.troops, obs.tn_needs_boat);
+        let ratio = sample_masked_minp(&ratio_logits, &r_mask, cfg.ratio_temp, cfg.min_p, rng);
+        let econ = sample_masked_minp(&econ_logits, &obs.econ_mask, cfg.econ_temp, cfg.min_p, rng);
+        let special = sample_masked_minp(&special_logits, &obs.special_mask, cfg.spc_temp, cfg.min_p, rng);
+        StrategyDecision {
+            mil_action: mil,
+            ratio_action: ratio,
+            econ_action: econ,
+            special_action: special,
+            value: 0.0,
+        }
+    }
+
     fn select_sampled(&self, obs: &StrategyObs, temp: f32, rng: &mut impl Rng) -> StrategyDecision {
         let (actor_h, ent, mil_logits, econ_logits, special_logits, value) =
             self.encode_backbone(obs, true);
@@ -1387,6 +1450,29 @@ impl StrategyNetV7 {
         }
     }
 
+    fn select_with_config(
+        &self,
+        obs: &StrategyObs,
+        cfg: SamplingConfig,
+        rng: &mut impl Rng,
+    ) -> StrategyDecision {
+        let (actor_h, ent, mil_logits, econ_logits, special_logits, _) =
+            self.encode_backbone(obs, false);
+        let mil = sample_masked_minp(&mil_logits, &obs.mil_mask, cfg.mil_temp, cfg.min_p, rng);
+        let ratio_logits = self.ratio_logits_for(&actor_h, &ent, obs, mil);
+        let r_mask = ratio_mask_for_mil(mil, obs.troops, obs.tn_needs_boat);
+        let ratio = sample_masked_minp(&ratio_logits, &r_mask, cfg.ratio_temp, cfg.min_p, rng);
+        let econ = sample_masked_minp(&econ_logits, &obs.econ_mask, cfg.econ_temp, cfg.min_p, rng);
+        let special = sample_masked_minp(&special_logits, &obs.special_mask, cfg.spc_temp, cfg.min_p, rng);
+        StrategyDecision {
+            mil_action: mil,
+            ratio_action: ratio,
+            econ_action: econ,
+            special_action: special,
+            value: 0.0,
+        }
+    }
+
     fn select_sampled(&self, obs: &StrategyObs, temp: f32, rng: &mut impl Rng) -> StrategyDecision {
         let (actor_h, ent, mil_logits, econ_logits, special_logits, value) =
             self.encode_backbone(obs, true);
@@ -1466,6 +1552,37 @@ impl StrategyNet {
         }
     }
 
+    /// Fast actor-only AlphaStar-style per-head temperature + `min_p` selection (skips critic!).
+    pub fn select_with_config(
+        &self,
+        obs: &StrategyObs,
+        cfg: SamplingConfig,
+        rng: &mut impl Rng,
+    ) -> StrategyDecision {
+        if cfg.is_greedy() {
+            return self.select_greedy(obs);
+        }
+        match &self.arch {
+            StrategyArch::V5(m) => {
+                let out = m.forward(obs);
+                let mil = sample_masked_minp(&out.mil_logits, &obs.mil_mask, cfg.mil_temp, cfg.min_p, rng);
+                let r_mask = ratio_mask_for_mil(mil, obs.troops, obs.tn_needs_boat);
+                let ratio = sample_masked_minp(&out.ratio_logits, &r_mask, cfg.ratio_temp, cfg.min_p, rng);
+                let econ = sample_masked_minp(&out.econ_logits, &obs.econ_mask, cfg.econ_temp, cfg.min_p, rng);
+                let special = sample_masked_minp(&out.special_logits, &obs.special_mask, cfg.spc_temp, cfg.min_p, rng);
+                StrategyDecision {
+                    mil_action: mil,
+                    ratio_action: ratio,
+                    econ_action: econ,
+                    special_action: special,
+                    value: 0.0,
+                }
+            }
+            StrategyArch::V6(m) => m.select_with_config(obs, cfg, rng),
+            StrategyArch::V7(m) => m.select_with_config(obs, cfg, rng),
+        }
+    }
+
     pub fn select_sampled(&self, obs: &StrategyObs, temp: f32, rng: &mut impl Rng) -> StrategyDecision {
         match &self.arch {
             StrategyArch::V5(m) => {
@@ -1501,16 +1618,38 @@ fn argmax_masked(logits: &[f32], mask: &[bool]) -> usize {
     best_i
 }
 
-fn sample_masked(logits: &[f32], mask: &[bool], temp: f32, rng: &mut impl Rng) -> usize {
-    let scaled: Vec<f32> = logits.iter().map(|&v| v / temp.max(0.05)).collect();
-    let probs = softmax_masked(&scaled, mask);
+fn sample_masked_minp(
+    logits: &[f32],
+    mask: &[bool],
+    temp: f32,
+    min_p: f32,
+    rng: &mut impl Rng,
+) -> usize {
+    if temp <= 1e-4 {
+        return argmax_masked(logits, mask);
+    }
+    let best_i = argmax_masked(logits, mask);
+    let mut keep = mask.to_vec();
+    if min_p > 0.0 {
+        let base_p = softmax_masked(logits, mask);
+        for i in 0..keep.len() {
+            keep[i] = mask[i] && (base_p[i] >= min_p || i == best_i);
+        }
+    }
+    let inv_t = 1.0 / temp.max(0.05);
+    let scaled: Vec<f32> = logits.iter().map(|&v| v * inv_t).collect();
+    let probs = softmax_masked(&scaled, &keep);
     let r: f32 = rng.gen();
     let mut acc = 0.0f32;
     for (i, &p) in probs.iter().enumerate() {
         acc += p;
-        if r <= acc && mask[i] {
+        if r <= acc && keep[i] {
             return i;
         }
     }
-    argmax_masked(logits, mask)
+    best_i
+}
+
+fn sample_masked(logits: &[f32], mask: &[bool], temp: f32, rng: &mut impl Rng) -> usize {
+    sample_masked_minp(logits, mask, temp, 0.0, rng)
 }

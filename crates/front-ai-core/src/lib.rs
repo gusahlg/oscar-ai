@@ -17,5 +17,5 @@ pub use start_net::{
     extract_start_features, extract_start_features_from_sim, heuristic_score_candidates,
     StartFeatures, StartLocationNet, START_CANDIDATES, START_GRID, START_LOCAL_DIM, START_MAP_CH,
 };
-pub use strategy_net::{StrategyDecision, StrategyNet, StrategyOutput};
+pub use strategy_net::{SamplingConfig, StrategyDecision, StrategyNet, StrategyOutput};
 pub use weights::{Tensor, WeightStore};

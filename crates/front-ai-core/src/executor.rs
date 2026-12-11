@@ -1,6 +1,6 @@
 use crate::features::*;
 use crate::start_net::{extract_start_features_from_sim, heuristic_score_candidates, StartLocationNet};
-use crate::strategy_net::{StrategyDecision, StrategyNet};
+use crate::strategy_net::{SamplingConfig, StrategyDecision, StrategyNet};
 use front_sim::bots::{
     find_best_defense_post_tile, find_best_factory_tile, find_best_interior_tile,
     find_best_nuke_target, find_best_port_tile, find_best_sam_tile, find_upgradable_structure,
@@ -774,6 +774,23 @@ impl FrontAiAgent {
         let obs = extract_strategy_obs_with_state(sim, pid, state);
         let dec = if let Some(ref net) = self.strategy_net {
             net.select_greedy(&obs)
+        } else {
+            grandmaster_teacher_decision(sim, pid, &obs)
+        };
+        (obs, dec)
+    }
+
+    pub fn decide_with_sampling(
+        &self,
+        sim: &GameSim,
+        pid: PlayerId,
+        state: &mut AgentRuntimeState,
+        cfg: SamplingConfig,
+        rng: &mut impl rand::Rng,
+    ) -> (StrategyObs, StrategyDecision) {
+        let obs = extract_strategy_obs_with_state(sim, pid, state);
+        let dec = if let Some(ref net) = self.strategy_net {
+            net.select_with_config(&obs, cfg, rng)
         } else {
             grandmaster_teacher_decision(sim, pid, &obs)
         };
