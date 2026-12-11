@@ -172,6 +172,9 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
         entry.telemetry = "Playing";
       } else if (line.includes("GAME_OVER")) {
         entry.telemetry = "Match finished";
+      } else if (line.includes("alive=false")) {
+        entry.status = "running";
+        entry.telemetry = "Eliminated";
       } else {
         const m = line.match(/land=([0-9.]+)%.*troops=(\d+).*gold=(\d+).*avgMs=([0-9.]+)/);
         if (m) {
@@ -320,7 +323,7 @@ ${fwFlag}
           statusEl.textContent = detected ? \`Ready to join lobby \${detected}\` : "Click 'Create Lobby' in the game first.";
         } else {
           statusEl.innerHTML = live.map(a => {
-            const dot = a.status === "running" ? "#22c55e" : a.status === "lobby" ? "#38bdf8" : "#f59e0b";
+            const dot = a.telemetry === "Eliminated" ? "#64748b" : a.status === "running" ? "#22c55e" : a.status === "lobby" ? "#38bdf8" : "#f59e0b";
             return \`<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:2px;">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:\${dot};margin-right:4px;"></span>

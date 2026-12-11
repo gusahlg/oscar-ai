@@ -385,26 +385,35 @@ impl TransformerBlock {
             }
         }
         let attn_out = self.attn.forward(&normed, n_tok, &normed, n_tok, Some(valid), Some(valid));
+        let mut v_idx = Vec::with_capacity(n_tok);
+        let mut n2_packed = Vec::with_capacity(n_tok * d);
         for i in 0..n_tok {
             if valid[i] {
+                let row = &mut x[i * d..(i + 1) * d];
+                let arow = &attn_out[i * d..(i + 1) * d];
                 for j in 0..d {
-                    x[i * d + j] += attn_out[i * d + j];
+                    row[j] += arow[j];
                 }
+                v_idx.push(i);
+                let start = n2_packed.len();
+                n2_packed.extend_from_slice(row);
+                self.ln2.forward_inplace(&mut n2_packed[start..start + d]);
             }
         }
-        let mut h_ff = vec![0.0f32; self.ff1.out_dim];
-        let mut out_ff = vec![0.0f32; d];
-        for i in 0..n_tok {
-            if !valid[i] {
-                continue;
-            }
-            let mut n2 = x[i * d..(i + 1) * d].to_vec();
-            self.ln2.forward_inplace(&mut n2);
-            self.ff1.forward_into(&n2, &mut h_ff);
-            silu_inplace(&mut h_ff);
-            self.ff2.forward_into(&h_ff, &mut out_ff);
+        let nv = v_idx.len();
+        if nv == 0 {
+            return;
+        }
+        let mut h_ff = vec![0.0f32; nv * self.ff1.out_dim];
+        let mut out_ff = vec![0.0f32; nv * d];
+        self.ff1.forward_batch_into(&n2_packed, nv, &mut h_ff);
+        silu_inplace(&mut h_ff);
+        self.ff2.forward_batch_into(&h_ff, nv, &mut out_ff);
+        for (vi, &i) in v_idx.iter().enumerate() {
+            let row = &mut x[i * d..(i + 1) * d];
+            let frow = &out_ff[vi * d..(vi + 1) * d];
             for j in 0..d {
-                x[i * d + j] += out_ff[j];
+                row[j] += frow[j];
             }
         }
     }
@@ -449,26 +458,35 @@ impl CrossAttnBlock {
             self.kvln.forward_inplace(dst);
         }
         let attn_out = self.attn.forward(&qn, n_q, &kvn, n_kv, Some(q_valid), None);
+        let mut v_idx = Vec::with_capacity(n_q);
+        let mut n2_packed = Vec::with_capacity(n_q * d);
         for i in 0..n_q {
             if q_valid[i] {
+                let row = &mut q_x[i * d..(i + 1) * d];
+                let arow = &attn_out[i * d..(i + 1) * d];
                 for j in 0..d {
-                    q_x[i * d + j] += attn_out[i * d + j];
+                    row[j] += arow[j];
                 }
+                v_idx.push(i);
+                let start = n2_packed.len();
+                n2_packed.extend_from_slice(row);
+                self.ln2.forward_inplace(&mut n2_packed[start..start + d]);
             }
         }
-        let mut h_ff = vec![0.0f32; self.ff1.out_dim];
-        let mut out_ff = vec![0.0f32; d];
-        for i in 0..n_q {
-            if !q_valid[i] {
-                continue;
-            }
-            let mut n2 = q_x[i * d..(i + 1) * d].to_vec();
-            self.ln2.forward_inplace(&mut n2);
-            self.ff1.forward_into(&n2, &mut h_ff);
-            silu_inplace(&mut h_ff);
-            self.ff2.forward_into(&h_ff, &mut out_ff);
+        let nv = v_idx.len();
+        if nv == 0 {
+            return;
+        }
+        let mut h_ff = vec![0.0f32; nv * self.ff1.out_dim];
+        let mut out_ff = vec![0.0f32; nv * d];
+        self.ff1.forward_batch_into(&n2_packed, nv, &mut h_ff);
+        silu_inplace(&mut h_ff);
+        self.ff2.forward_batch_into(&h_ff, nv, &mut out_ff);
+        for (vi, &i) in v_idx.iter().enumerate() {
+            let row = &mut q_x[i * d..(i + 1) * d];
+            let frow = &out_ff[vi * d..(vi + 1) * d];
             for j in 0..d {
-                q_x[i * d + j] += out_ff[j];
+                row[j] += frow[j];
             }
         }
     }
@@ -629,8 +647,7 @@ impl StrategyNetV6 {
         silu_inplace(&mut m_vec);
 
         let n_sp = h2 * w2; // 16
-        let mut m_toks = vec![0.0f32; n_sp * 128];
-        let mut tok_in = [0.0f32; 68];
+        let mut tok_in_batch = vec![0.0f32; n_sp * 68];
         for ry in 0..h2 {
             let ry_n = (ry as f32 + 0.5) / (h2 as f32);
             let sy = (std::f32::consts::PI * ry_n).sin();
@@ -638,43 +655,52 @@ impl StrategyNetV6 {
                 let rx_n = (rx as f32 + 0.5) / (w2 as f32);
                 let sx = (std::f32::consts::PI * rx_n).sin();
                 let ti = ry * w2 + rx;
+                let dst = &mut tok_in_batch[ti * 68..(ti + 1) * 68];
                 for ch in 0..64 {
-                    tok_in[ch] = m_feat[ch * n_sp + ti];
+                    dst[ch] = m_feat[ch * n_sp + ti];
                 }
-                tok_in[64] = rx_n;
-                tok_in[65] = ry_n;
-                tok_in[66] = sx;
-                tok_in[67] = sy;
-                let dst = &mut m_toks[ti * 128..(ti + 1) * 128];
-                self.m_tok_proj.forward_into(&tok_in, dst);
-                self.m_tok_ln.forward_inplace(dst);
-                silu_inplace(dst);
+                dst[64] = rx_n;
+                dst[65] = ry_n;
+                dst[66] = sx;
+                dst[67] = sy;
             }
+        }
+        let mut m_toks = vec![0.0f32; n_sp * 128];
+        self.m_tok_proj.forward_batch_into(&tok_in_batch, n_sp, &mut m_toks);
+        for ti in 0..n_sp {
+            let dst = &mut m_toks[ti * 128..(ti + 1) * 128];
+            self.m_tok_ln.forward_inplace(dst);
+            silu_inplace(dst);
         }
 
         // 3. Entity Relational Transformer + Spatial Cross-Attention
         let d_e = 128usize;
         let mut ent = vec![0.0f32; MAX_ENTITIES * d_e];
-        let mut any_valid = false;
+        let mut valid_slots = Vec::with_capacity(MAX_ENTITIES);
+        let mut e_in_batch = Vec::with_capacity(MAX_ENTITIES * ENTITY_DIM);
         for i in 0..MAX_ENTITIES {
-            if !obs.entity_valid[i] {
-                continue;
+            if obs.entity_valid[i] {
+                valid_slots.push(i);
+                e_in_batch.extend_from_slice(&obs.entities[i]);
             }
-            any_valid = true;
-            let dst = &mut ent[i * d_e..(i + 1) * d_e];
-            self.e_in.forward_into(&obs.entities[i], dst);
-            self.e_in_ln.forward_inplace(dst);
-            silu_inplace(dst);
         }
+        let any_valid = !valid_slots.is_empty();
         if any_valid {
+            let nv = valid_slots.len();
+            let mut e_proj = vec![0.0f32; nv * d_e];
+            self.e_in.forward_batch_into(&e_in_batch, nv, &mut e_proj);
+            for (vi, &slot) in valid_slots.iter().enumerate() {
+                let dst = &mut ent[slot * d_e..(slot + 1) * d_e];
+                dst.copy_from_slice(&e_proj[vi * d_e..(vi + 1) * d_e]);
+                self.e_in_ln.forward_inplace(dst);
+                silu_inplace(dst);
+            }
             self.e_tf0.forward_inplace(&mut ent, MAX_ENTITIES, &obs.entity_valid);
             self.e_tf1.forward_inplace(&mut ent, MAX_ENTITIES, &obs.entity_valid);
             self.e_x
                 .forward_inplace(&mut ent, MAX_ENTITIES, &m_toks, n_sp, &obs.entity_valid);
-            for i in 0..MAX_ENTITIES {
-                if obs.entity_valid[i] {
-                    self.e_out_ln.forward_inplace(&mut ent[i * d_e..(i + 1) * d_e]);
-                }
+            for &slot in &valid_slots {
+                self.e_out_ln.forward_inplace(&mut ent[slot * d_e..(slot + 1) * d_e]);
             }
         }
 
@@ -766,27 +792,33 @@ impl StrategyNetV6 {
         let mut special_logits = vec![f32::NEG_INFINITY; NUM_SPECIAL_ACTIONS];
         special_logits[0] = spc_noop;
 
-        let mut pair = [0.0f32; 256];
-        pair[..128].copy_from_slice(&h_proj);
-        let mut eh = [0.0f32; 128];
-        let mut scores = [0.0f32; 8];
-        for k in 0..MAX_ENTITIES {
-            if !obs.entity_valid[k] {
-                continue;
+        if !valid_slots.is_empty() {
+            let nv = valid_slots.len();
+            let mut pair_batch = vec![0.0f32; nv * 256];
+            for (vi, &k) in valid_slots.iter().enumerate() {
+                pair_batch[vi * 256..vi * 256 + 128].copy_from_slice(&h_proj);
+                pair_batch[vi * 256 + 128..(vi + 1) * 256].copy_from_slice(&ent[k * d_e..(k + 1) * d_e]);
             }
-            pair[128..].copy_from_slice(&ent[k * d_e..(k + 1) * d_e]);
-            self.ent_act_fc.forward_into(&pair, &mut eh);
-            self.ent_act_ln.forward_inplace(&mut eh);
-            silu_inplace(&mut eh);
-            self.ent_act_out.forward_into(&eh, &mut scores);
-            mil_logits[2 + k] = scores[0];
-            mil_logits[2 + MAX_ENTITIES + k] = scores[1];
-            mil_logits[2 + MAX_ENTITIES * 2 + k] = scores[2];
-            special_logits[1 + k] = scores[3];
-            special_logits[1 + MAX_ENTITIES + k] = scores[4];
-            special_logits[1 + MAX_ENTITIES * 2 + k] = scores[5];
-            special_logits[1 + MAX_ENTITIES * 3 + k] = scores[6];
-            special_logits[1 + MAX_ENTITIES * 4 + k] = scores[7];
+            let mut eh_batch = vec![0.0f32; nv * 128];
+            self.ent_act_fc.forward_batch_into(&pair_batch, nv, &mut eh_batch);
+            for vi in 0..nv {
+                let row = &mut eh_batch[vi * 128..(vi + 1) * 128];
+                self.ent_act_ln.forward_inplace(row);
+                silu_inplace(row);
+            }
+            let mut scores_batch = vec![0.0f32; nv * 8];
+            self.ent_act_out.forward_batch_into(&eh_batch, nv, &mut scores_batch);
+            for (vi, &k) in valid_slots.iter().enumerate() {
+                let scores = &scores_batch[vi * 8..(vi + 1) * 8];
+                mil_logits[2 + k] = scores[0];
+                mil_logits[2 + MAX_ENTITIES + k] = scores[1];
+                mil_logits[2 + MAX_ENTITIES * 2 + k] = scores[2];
+                special_logits[1 + k] = scores[3];
+                special_logits[1 + MAX_ENTITIES + k] = scores[4];
+                special_logits[1 + MAX_ENTITIES * 2 + k] = scores[5];
+                special_logits[1 + MAX_ENTITIES * 3 + k] = scores[6];
+                special_logits[1 + MAX_ENTITIES * 4 + k] = scores[7];
+            }
         }
 
         (actor_h, ent, mil_logits, econ_logits, special_logits, value)
