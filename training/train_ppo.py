@@ -633,6 +633,17 @@ def main() -> None:
     parser.add_argument("--amp", action="store_true", help="Enable BF16 autocast on Ampere/Hopper GPUs")
     parser.add_argument("--compile", action="store_true", help="Enable torch.compile on PPO update forward")
     parser.add_argument("--no-async-rollout", action="store_true", help="Disable double-buffered async rollout overlap")
+    parser.add_argument(
+        "--league-seed",
+        type=str,
+        default=None,
+        help="Optional fast .fwai path to seed CPU league opponents (auto-uses weights/strategy_net_v6.fwai for v7t)",
+    )
+    parser.add_argument(
+        "--no-self-league",
+        action="store_true",
+        help="Do not push current model weights into CPU league_nets (auto-enabled for heavy v7t)",
+    )
     parser.add_argument("--export-f32", action="store_true", help="Force FP32 FWAI v1 export even for v7 (default: INT8 Q8 actor-only for v7)")
     parser.add_argument("--start-stage", type=int, default=0)
     parser.add_argument("--out", type=Path, default=Path("weights/strategy_net.fwai"))
@@ -788,9 +799,23 @@ def main() -> None:
     def export_deploy(path: Path) -> None:
         export_fwai(base_model, path, quantize_q8=use_q8_export, actor_only=use_q8_export)
 
-    def add_league_all(path: Path) -> None:
+    skip_self_league = args.no_self_league or (args.arch == "v7t")
+
+    def add_league_all(path: Path, force: bool = False) -> None:
+        if skip_self_league and not force:
+            return
         for e in envs:
             e.add_league_checkpoint(str(path))
+
+    league_seed_path = args.league_seed
+    if league_seed_path is None and args.arch == "v7t" and Path("weights/strategy_net_v6.fwai").exists():
+        league_seed_path = "weights/strategy_net_v6.fwai"
+    if league_seed_path and Path(league_seed_path).exists():
+        add_league_all(Path(league_seed_path), force=True)
+        print(
+            f"  Seeded fast CPU league opponents from {league_seed_path} (skip_self_league={skip_self_league})",
+            flush=True,
+        )
 
     def set_curr_all(t_val: int, b_val: float) -> None:
         for e in envs:
@@ -1000,6 +1025,7 @@ def main() -> None:
                 pg["lr"] = lr_now
 
             # --- 1. Rollout Collection (Double-Buffered Async Overlap, 100% Pure On-Policy!) ---
+            t_upd0 = time.time()
             base_model.eval()
             with torch.no_grad():
                 if use_async and pool is not None:
@@ -1110,6 +1136,8 @@ def main() -> None:
             f_aux_ld = b_aux_ld.reshape(B)
 
             # --- 2. Precompute Frozen Anchor Logits ONCE Per Rollout (Actor-Only, 67-75% Faster!) ---
+            t_roll = time.time() - t_upd0
+            t_ppo0 = time.time()
             cached_anc = None
             cached_fix = None
             if not in_warmup:
@@ -1146,17 +1174,17 @@ def main() -> None:
                     idx = perm[start : start + args.minibatch_size]
                     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
                         if is_v7 and args.aux_coef > 0.0:
-                            # Unified forward_train routes through `torch.compile(base_model)` cleanly!
-                            ml, rl, el, sl, v_new, aux_pred = model.forward_train(
+                            # Unified forward(..., return_aux=True) routes directly through `torch.compile(base_model)`!
+                            ml, rl, el, sl, v_new, aux_pred = model(
                                 f_g[idx],
                                 f_e[idx],
                                 f_ev[idx],
                                 f_m[idx],
-                                f_am[idx],
+                                mil_action=f_am[idx],
                                 detach_critic_enc=in_warmup,
                                 detach_aux=in_warmup,
                                 compute_ratio=(not in_warmup),
-                                compute_aux=True,
+                                return_aux=True,
                             )
                         else:
                             ml, rl, el, sl, v_new = model(
@@ -1286,11 +1314,18 @@ def main() -> None:
             if not in_warmup and update % 10 == 0:
                 anchor_model.load_state_dict(base_model.state_dict())
 
+            t_ppo = time.time() - t_ppo0
             roll_wr = float(np.mean(recent_wins)) if recent_wins else 0.0
             roll_pl = float(np.mean(recent_places)) if recent_places else 0.0
             sps = total_decisions / max(time.time() - t_start, 1e-6)
 
-            if update == start_update or update == args.critic_warmup or update % 5 == 0 or update == args.updates:
+            if (
+                update <= start_update + 1
+                or update == args.critic_warmup
+                or update == args.critic_warmup + 1
+                or update % 5 == 0
+                or update == args.updates
+            ):
                 st = merge_stats([e.pop_episode_stats() for e in envs])
                 ep_n = max(int(st.get("episodes", 0)), 1)
                 conq_pct = st.get("conquest_wins", 0) / ep_n * 100.0
@@ -1312,7 +1347,7 @@ def main() -> None:
                     f"| Fac={st.get('factories_built',0)/ep_n:.1f} SAM={st.get('sams_built',0)/ep_n:.1f} "
                     f"Silo={st.get('silos_built',0)/ep_n:.1f} Atm={st.get('atoms_fired',0)/ep_n:.1f} "
                     f"Hyd={st.get('hydro_fired',0)/ep_n:.1f} "
-                    f"| {total_decisions/1e6:.2f}M ({sps:.0f}/s)",
+                    f"| roll={t_roll:.1f}s ppo={t_ppo:.1f}s {total_decisions/1e6:.2f}M ({sps:.0f}/s)",
                     flush=True,
                 )
 

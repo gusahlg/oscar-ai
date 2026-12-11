@@ -1044,7 +1044,10 @@ class StrategyNetV7(nn.Module):
         mil_mask: Optional[torch.Tensor] = None,
         detach_critic_enc: bool = False,
         compute_value: bool = True,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        detach_aux: bool = False,
+        compute_ratio: bool = True,
+        return_aux: bool = False,
+    ):
         actor_h, ent_embs, mil_logits, econ_logits, special_logits, value = self.encode_backbone(
             global_feat,
             entities,
@@ -1053,12 +1056,18 @@ class StrategyNetV7(nn.Module):
             detach_critic_enc=detach_critic_enc,
             compute_value=compute_value,
         )
-        if mil_action is None:
-            if mil_mask is not None:
-                mil_action = mil_logits.masked_fill(~mil_mask, -1e9).argmax(dim=-1)
-            else:
-                mil_action = mil_logits.argmax(dim=-1)
-        ratio_logits = self.ratio_logits_for(actor_h, ent_embs, entity_valid, mil_action, global_feat)
+        if compute_ratio:
+            if mil_action is None:
+                if mil_mask is not None:
+                    mil_action = mil_logits.masked_fill(~mil_mask, -1e9).argmax(dim=-1)
+                else:
+                    mil_action = mil_logits.argmax(dim=-1)
+            ratio_logits = self.ratio_logits_for(actor_h, ent_embs, entity_valid, mil_action, global_feat)
+        else:
+            ratio_logits = None
+        if return_aux:
+            aux_pred = self.aux_logits(actor_h.detach() if detach_aux else actor_h)
+            return mil_logits, ratio_logits, econ_logits, special_logits, value, aux_pred
         return mil_logits, ratio_logits, econ_logits, special_logits, value
 
 
