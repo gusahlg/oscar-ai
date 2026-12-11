@@ -6,7 +6,7 @@
  * through ONE single port (default 8080), so Cloudflare Quick Tunnel or Tailscale Funnel
  * can share ONE clickable HTTPS URL with zero domain setup and zero installs for friends!
  */
-import { ChildProcess } from "node:child_process";
+import { ChildProcess, execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -49,6 +49,7 @@ interface ActiveAi {
   name: string;
   modelId: string;
   modelLabel: string;
+  computeHost: string;
   ruleset: string;
   status: "joining" | "lobby" | "running" | "exited";
   startedAt: number;
@@ -67,6 +68,51 @@ const args = parseArgs();
 let dynamicPublicUrl = args.publicUrl;
 let autoJoinCount = 0; // Optional 0..4: automatically spawn N Oscar-AI bots whenever a private lobby is created
 let selectedModelId = "auto"; // "auto" | "v7t" | "v7m" | "v6"
+let selectedComputeHost = "local"; // "local" | remote ssh host (e.g. "louise-pc")
+const candidateSshHosts = (process.env.OSCAR_SSH_HOSTS ?? "louise-pc")
+  .split(",")
+  .map((s) => s.trim())
+  .filter((s) => /^[a-zA-Z0-9._@-]+$/.test(s));
+const readySshHosts = new Set<string>();
+
+function probeSshHosts(): void {
+  const bin = rustBinaryPath(repoRoot, "front-live-client");
+  for (const host of candidateSshHosts) {
+    execFile(
+      "ssh",
+      ["-o", "BatchMode=yes", "-o", "ConnectTimeout=2", "-T", host, "test", "-x", bin],
+      { timeout: 4000 },
+      (err) => {
+        if (!err) {
+          if (!readySshHosts.has(host)) {
+            console.log(`[gateway] Remote SSH AI compute ready: ${host}`);
+          }
+          readySshHosts.add(host);
+        } else {
+          readySshHosts.delete(host);
+        }
+      },
+    );
+  }
+}
+probeSshHosts();
+setInterval(probeSshHosts, 60_000).unref();
+
+function listAvailableHosts(): { id: string; label: string }[] {
+  const out = [{ id: "local", label: "Local CPU" }];
+  for (const host of candidateSshHosts) {
+    if (readySshHosts.has(host)) {
+      out.push({ id: host, label: `${host} (SSH)` });
+    }
+  }
+  return out;
+}
+
+function resolveComputeHost(requested?: string): string {
+  const h = (requested || selectedComputeHost || "local").trim();
+  if (h !== "local" && readySshHosts.has(h)) return h;
+  return "local";
+}
 const activeAis = new Map<number, ActiveAi>();
 let nextAiId = 1;
 let lastLobbyCode = "";
@@ -137,16 +183,14 @@ function resolveModelOption(ruleset: "frontwars" | "openfront", modelId?: string
   return opts.find((o) => o.id === wanted) || opts[0];
 }
 
-function spawnOscarAi(code: string, customName?: string, modelId?: string): ActiveAi {
+function spawnOscarAi(code: string, customName?: string, modelId?: string, computeHost?: string): ActiveAi {
   const cleanCode = code.trim().replace(/^.*\/w\d+\//, "").replace(/[?#].*$/, "");
   if (!/^[A-Za-z0-9_-]{4,32}$/.test(cleanCode)) {
     throw new Error(`Invalid lobby invite code: '${code}'`);
   }
   const id = nextAiId++;
-  const runningForCode = [...activeAis.values()].filter(
-    (a) => a.code === cleanCode && a.status !== "exited",
-  ).length;
   const chosenModel = resolveModelOption(args.ruleset, modelId);
+  const chosenHost = resolveComputeHost(computeHost);
   const defaultPrefix =
     chosenModel.id === "v7t"
       ? "OscarTitan"
@@ -155,12 +199,19 @@ function spawnOscarAi(code: string, customName?: string, modelId?: string): Acti
         : chosenModel.id === "v6"
           ? "OscarV6"
           : "OscarAI";
-  const name =
-    customName && customName.trim().length > 0
-      ? customName.trim().slice(0, 20)
-      : runningForCode === 0
-        ? defaultPrefix
-        : `${defaultPrefix}_${runningForCode + 1}`;
+  const usedNames = new Set(
+    [...activeAis.values()]
+      .filter((a) => a.code === cleanCode && a.status !== "exited")
+      .map((a) => a.name),
+  );
+  let name = customName && customName.trim().length > 0 ? customName.trim().slice(0, 20) : defaultPrefix;
+  if (!customName || customName.trim().length === 0) {
+    if (usedNames.has(name)) {
+      let n = 2;
+      while (usedNames.has(`${defaultPrefix}_${n}`)) n++;
+      name = `${defaultPrefix}_${n}`;
+    }
+  }
 
   const rustBin = rustBinaryPath(repoRoot, "front-live-client");
   const startWeights = path.join(repoRoot, "weights/start_net.fwai");
@@ -172,29 +223,34 @@ function spawnOscarAi(code: string, customName?: string, modelId?: string): Acti
     FRONTWARS_RULES: args.ruleset === "frontwars" ? "1" : "0",
   };
 
+  const joinArgs = [
+    joinScript,
+    "--code",
+    cleanCode,
+    "--name",
+    name,
+    "--host",
+    "127.0.0.1",
+    "--num-workers",
+    String(args.numWorkers),
+    "--base-port",
+    String(args.baseWorkerPort),
+    "--ruleset",
+    args.ruleset,
+    "--start-weights",
+    startWeights,
+    "--strategy-weights",
+    strategyWeights,
+    "--rust-bin",
+    rustBin,
+  ];
+  if (chosenHost !== "local") {
+    joinArgs.push("--ssh-host", chosenHost);
+  }
+
   const proc = spawnTsx(
     path.join(repoRoot, "vendor/OpenFrontIO"),
-    [
-      joinScript,
-      "--code",
-      cleanCode,
-      "--name",
-      name,
-      "--host",
-      "127.0.0.1",
-      "--num-workers",
-      String(args.numWorkers),
-      "--base-port",
-      String(args.baseWorkerPort),
-      "--ruleset",
-      args.ruleset,
-      "--start-weights",
-      startWeights,
-      "--strategy-weights",
-      strategyWeights,
-      "--rust-bin",
-      rustBin,
-    ],
+    joinArgs,
     {
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
@@ -207,6 +263,7 @@ function spawnOscarAi(code: string, customName?: string, modelId?: string): Acti
     name,
     modelId: chosenModel.id,
     modelLabel: chosenModel.label,
+    computeHost: chosenHost,
     ruleset: args.ruleset,
     status: "joining",
     startedAt: Date.now(),
@@ -388,15 +445,22 @@ ${fwFlag}
         <label style="font-size:11px;color:#cbd5e1;display:block;margin-bottom:3px;">Lobby Invite Code (auto-detected):</label>
         <input id="oscar-code" placeholder="Create a lobby first..." style="width:100%;box-sizing:border-box;background:#020617;border:1px solid #334155;border-radius:6px;padding:6px 8px;color:#f8fafc;font-family:monospace;font-size:12px;" />
       </div>
-      <div style="display:flex;gap:6px;margin-bottom:6px;">
-        <button id="oscar-add1" style="flex:1;background:#0284c7;color:#fff;border:none;border-radius:7px;padding:7px 8px;font-weight:700;cursor:pointer;">+ Add Oscar-AI</button>
-        <button id="oscar-add3" style="background:#0f766e;color:#fff;border:none;border-radius:7px;padding:7px 10px;font-weight:700;cursor:pointer;">+3 AIs</button>
-      </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;background:rgba(2,6,23,0.6);border:1px solid #1e293b;border-radius:7px;padding:5px 8px;">
         <span style="font-size:11px;color:#cbd5e1;">AI Brain:</span>
         <select id="oscar-model" style="background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:5px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;">
           <option value="auto">Auto (Best)</option>
         </select>
+      </div>
+      <div id="oscar-host-row" style="display:none;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;background:rgba(2,6,23,0.6);border:1px solid #1e293b;border-radius:7px;padding:5px 8px;">
+        <span style="font-size:11px;color:#cbd5e1;">Run Brain On:</span>
+        <select id="oscar-host" style="background:#0f172a;color:#a78bfa;border:1px solid #334155;border-radius:5px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;">
+          <option value="local">Local CPU</option>
+        </select>
+      </div>
+      <div style="display:flex;gap:5px;margin-bottom:6px;">
+        <button id="oscar-add1" style="flex:1;background:#0284c7;color:#fff;border:none;border-radius:7px;padding:7px 8px;font-weight:700;cursor:pointer;font-size:12px;">+ Add Oscar-AI</button>
+        <button id="oscar-add3" style="background:#0f766e;color:#fff;border:none;border-radius:7px;padding:7px 9px;font-weight:700;cursor:pointer;font-size:12px;">+3</button>
+        <button id="oscar-addmix" title="Add 1 of each installed model size (Titan + Fast + v6)" style="display:none;background:#6d28d9;color:#fff;border:none;border-radius:7px;padding:7px 8px;font-weight:700;cursor:pointer;font-size:11px;">+1 Each</button>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;background:rgba(2,6,23,0.6);border:1px solid #1e293b;border-radius:7px;padding:5px 8px;">
         <span style="font-size:11px;color:#cbd5e1;">Auto-add on Create Lobby:</span>
@@ -422,11 +486,22 @@ ${fwFlag}
     const codeInput = panel.querySelector("#oscar-code");
     const statusEl = panel.querySelector("#oscar-status");
     const modelSel = panel.querySelector("#oscar-model");
+    const hostRow = panel.querySelector("#oscar-host-row");
+    const hostSel = panel.querySelector("#oscar-host");
+    const add1Btn = panel.querySelector("#oscar-add1");
+    const addMixBtn = panel.querySelector("#oscar-addmix");
     const autoJoinSel = panel.querySelector("#oscar-autojoin");
     let open = false;
     let latestLobbyPath = "";
     let serverPublicUrl = "";
     let lastModelsSig = "";
+    let lastHostsSig = "";
+    let cachedModels = [];
+
+    function syncAddButtonLabel() {
+      const m = modelSel.value || "auto";
+      add1Btn.textContent = m === "v7t" ? "+ Add Titan" : m === "v7m" ? "+ Add Fast" : m === "v6" ? "+ Add v6" : "+ Add Oscar-AI";
+    }
 
     function setOpen(v) {
       open = v;
@@ -436,11 +511,21 @@ ${fwFlag}
     pill.onclick = () => setOpen(!open);
     panel.querySelector("#oscar-close").onclick = () => setOpen(false);
     modelSel.onchange = async () => {
+      syncAddButtonLabel();
       try {
         await fetch("/oscar-ai/config", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ modelId: modelSel.value || "auto" }),
+        });
+      } catch (e) {}
+    };
+    hostSel.onchange = async () => {
+      try {
+        await fetch("/oscar-ai/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ computeHost: hostSel.value || "local" }),
         });
       } catch (e) {}
     };
@@ -474,6 +559,7 @@ ${fwFlag}
         latestLobbyPath = data.lastLobbyPath || (urlCode ? window.location.pathname : "");
         serverPublicUrl = (data.publicUrl || "").replace(/\\/+$/, "");
         if (Array.isArray(data.availableModels) && !modelSel.matches(":focus")) {
+          cachedModels = data.availableModels;
           const sig = data.availableModels.map(m => m.id + ":" + m.label).join("|");
           if (sig !== lastModelsSig) {
             lastModelsSig = sig;
@@ -484,6 +570,22 @@ ${fwFlag}
           if (typeof data.selectedModelId === "string") {
             modelSel.value = data.selectedModelId;
           }
+          syncAddButtonLabel();
+          const nonAuto = data.availableModels.filter(m => m.id !== "auto");
+          addMixBtn.style.display = nonAuto.length >= 2 ? "inline-block" : "none";
+        }
+        if (Array.isArray(data.availableHosts) && !hostSel.matches(":focus")) {
+          const hSig = data.availableHosts.map(h => h.id + ":" + h.label).join("|");
+          if (hSig !== lastHostsSig) {
+            lastHostsSig = hSig;
+            hostSel.innerHTML = data.availableHosts
+              .map(h => \`<option value="\${h.id}">\${h.label}</option>\`)
+              .join("");
+          }
+          if (typeof data.selectedComputeHost === "string") {
+            hostSel.value = data.selectedComputeHost;
+          }
+          hostRow.style.display = data.availableHosts.length >= 2 ? "flex" : "none";
         }
         if (typeof data.autoJoinCount === "number" && !autoJoinSel.matches(":focus")) {
           autoJoinSel.value = String(data.autoJoinCount);
@@ -498,10 +600,14 @@ ${fwFlag}
         } else {
           statusEl.innerHTML = live.map(a => {
             const dot = a.telemetry === "Eliminated" ? "#64748b" : a.status === "running" ? "#22c55e" : a.status === "lobby" ? "#38bdf8" : "#f59e0b";
+            const bCol = a.modelId === "v7t" ? "#a855f7" : a.modelId === "v7m" ? "#0ea5e9" : a.modelId === "v6" ? "#64748b" : "#14b8a6";
+            const bTxt = a.modelId === "v7t" ? "80M" : a.modelId === "v7m" ? "15M" : a.modelId === "v6" ? "v6" : "Best";
+            const hTag = a.computeHost && a.computeHost !== "local" ? \` <span style="color:#a78bfa;font-size:9px;">@\${a.computeHost}</span>\` : "";
             return \`<div style="display:flex;align-items:center;justify-content:space-between;gap:4px;margin-bottom:2px;">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
                 <span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:\${dot};margin-right:4px;"></span>
-                <b>\${a.name}</b> — \${a.telemetry || a.status}
+                <span style="display:inline-block;font-size:9px;font-weight:700;background:\${bCol};color:#fff;border-radius:4px;padding:0 4px;margin-right:4px;">\${bTxt}</span>
+                <b>\${a.name}</b>\${hTag} — \${a.telemetry || a.status}
               </span>
               <button data-stop-id="\${a.id}" title="Remove \${a.name}" style="background:none;border:none;color:#f87171;cursor:pointer;font-size:12px;padding:0 3px;">✕</button>
             </div>\`;
@@ -513,18 +619,20 @@ ${fwFlag}
       } catch (e) {}
     }
 
-    async function addAis(count) {
+    async function addAis(count, explicitModelId) {
       const code = (codeInput.value || detectCodeFromUrl()).trim();
       if (!code) {
         statusEl.textContent = "Create a private lobby first (or paste an invite code above).";
         return;
       }
+      const mId = explicitModelId || modelSel.value || "auto";
+      const cHost = hostSel.value || "local";
       statusEl.textContent = \`Joining \${count} Oscar-AI bot(s) to \${code}...\`;
       try {
         const r = await fetch("/oscar-ai/join", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, count, modelId: modelSel.value || "auto" }),
+          body: JSON.stringify({ code, count, modelId: mId, computeHost: cHost }),
         });
         const d = await r.json();
         if (!r.ok) statusEl.textContent = "Error: " + (d.error || r.status);
@@ -536,6 +644,12 @@ ${fwFlag}
 
     panel.querySelector("#oscar-add1").onclick = () => addAis(1);
     panel.querySelector("#oscar-add3").onclick = () => addAis(3);
+    addMixBtn.onclick = async () => {
+      const nonAuto = cachedModels.filter(m => m.id !== "auto");
+      for (const m of nonAuto) {
+        await addAis(1, m.id);
+      }
+    };
     panel.querySelector("#oscar-stop").onclick = async () => {
       await fetch("/oscar-ai/stop", { method: "POST" });
       refreshStatus();
@@ -621,6 +735,7 @@ const server = http.createServer(async (req, res) => {
   // Built-in Oscar-AI Control Endpoints
   if (pathname === "/oscar-ai/status" && req.method === "GET") {
     const models = listAvailableModels(args.ruleset).map(({ id, label }) => ({ id, label }));
+    const hosts = listAvailableHosts();
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(
       JSON.stringify({
@@ -631,6 +746,8 @@ const server = http.createServer(async (req, res) => {
         autoJoinCount,
         selectedModelId,
         availableModels: models,
+        selectedComputeHost: resolveComputeHost(),
+        availableHosts: hosts,
         activeAIs: [...activeAis.values()].map(({ proc: _p, ...rest }) => rest),
       }),
     );
@@ -648,8 +765,12 @@ const server = http.createServer(async (req, res) => {
         selectedModelId = resolved.id;
         console.log(`[gateway] Set selectedModelId=${selectedModelId} (${resolved.label})`);
       }
+      if (typeof body.computeHost === "string") {
+        selectedComputeHost = resolveComputeHost(body.computeHost);
+        console.log(`[gateway] Set selectedComputeHost=${selectedComputeHost}`);
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, autoJoinCount, selectedModelId }));
+      res.end(JSON.stringify({ ok: true, autoJoinCount, selectedModelId, selectedComputeHost }));
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid json" }));
@@ -705,15 +826,17 @@ const server = http.createServer(async (req, res) => {
       const count = Math.max(1, Math.min(8, Number(body.count ?? 1)));
       const name = typeof body.name === "string" ? body.name : undefined;
       const modelId = typeof body.modelId === "string" ? body.modelId : undefined;
+      const computeHost = typeof body.computeHost === "string" ? body.computeHost : undefined;
       const spawned = [];
       for (let i = 0; i < count; i++) {
         const botName = name && count === 1 ? name : name ? `${name}_${i + 1}` : undefined;
-        const entry = spawnOscarAi(code, botName, modelId);
+        const entry = spawnOscarAi(code, botName, modelId, computeHost);
         spawned.push({
           id: entry.id,
           name: entry.name,
           modelId: entry.modelId,
           modelLabel: entry.modelLabel,
+          computeHost: entry.computeHost,
           code: entry.code,
           status: entry.status,
         });

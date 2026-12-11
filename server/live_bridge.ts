@@ -120,6 +120,7 @@ export class RustBrainClient {
     strategyWeights: string,
     ruleset: string,
     private timeoutMs = 8000,
+    sshHost?: string,
   ) {
     const resolvedBin = resolveExecutablePath(rustBin);
     const cmdArgs = ["ipc-brain", "--ruleset", ruleset];
@@ -129,10 +130,23 @@ export class RustBrainClient {
     if (strategyWeights && fs.existsSync(strategyWeights)) {
       cmdArgs.push("--strategy-weights", strategyWeights);
     }
-    this.proc = spawn(resolvedBin, cmdArgs, {
-      stdio: ["pipe", "pipe", "inherit"],
-      windowsHide: true,
-    });
+    const cleanSsh = (sshHost || "").trim();
+    if (cleanSsh && /^[a-zA-Z0-9._@-]+$/.test(cleanSsh)) {
+      // Run pure-Rust `front-live-client ipc-brain` over SSH stdin/stdout on remote host (e.g. `louise-pc`)!
+      this.proc = spawn(
+        "ssh",
+        ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-T", cleanSsh, resolvedBin, ...cmdArgs],
+        {
+          stdio: ["pipe", "pipe", "inherit"],
+          windowsHide: true,
+        },
+      );
+    } else {
+      this.proc = spawn(resolvedBin, cmdArgs, {
+        stdio: ["pipe", "pipe", "inherit"],
+        windowsHide: true,
+      });
+    }
     this.rl = readline.createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => {
       const req = this.pending.shift();

@@ -51,6 +51,7 @@ function parseArgs() {
     startWeights: get("--start-weights", path.join(REPO_ROOT, "weights/start_net.fwai")),
     strategyWeights: get("--strategy-weights", defaultStrat),
     rustBin: resolveExecutablePath(get("--rust-bin", rustBinaryPath(REPO_ROOT, "front-live-client"))),
+    sshHost: get("--ssh-host", ""),
     decisionTicks: parseInt(get("--decision-ticks", "4"), 10),
     maxTicks: parseInt(get("--max-ticks", "0"), 10),
   };
@@ -67,8 +68,16 @@ async function main() {
   const wsUrl = opts.wsUrl || `ws://${opts.host}:${opts.basePort + workerIdx}/`;
   const token = crypto.randomUUID();
 
-  console.log(`[FrontAI] Connecting to private lobby '${opts.code}' at ${wsUrl} as '${opts.name}'...`);
-  const brain = new RustBrainClient(opts.rustBin, opts.startWeights, opts.strategyWeights, opts.ruleset);
+  const where = opts.sshHost ? ` [brain via ssh:${opts.sshHost}]` : "";
+  console.log(`[FrontAI] Connecting to private lobby '${opts.code}' at ${wsUrl} as '${opts.name}'${where}...`);
+  const brain = new RustBrainClient(
+    opts.rustBin,
+    opts.startWeights,
+    opts.strategyWeights,
+    opts.ruleset,
+    10000,
+    opts.sshHost || undefined,
+  );
   const bridge = new LiveBridgeSession();
 
   const cleanup = () => {
