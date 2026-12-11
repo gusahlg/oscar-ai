@@ -97,10 +97,25 @@ async function main() {
   gw.stderr?.on("data", (d) => process.stderr.write(`   [gw-err] ${d.toString()}`));
   await waitForUrl(`${GW_URL}/oscar-ai/status`, 15_000);
 
-  // 3. Check HTML + Worker JS FrontWars injection
+  // 3. Check HTML integrity + FrontWars injection + ad stripping + Worker JS
   const html = await (await fetch(`${GW_URL}/`, { headers: { Accept: "text/html" } })).text();
   if (!html.includes("globalThis.__FRONTWARS_RULES__=true;") || !html.includes("oscar-ai-widget")) {
     throw new Error("Gateway did not inject FrontWars flag + Oscar-AI widget into HTML!");
+  }
+  if (
+    !html.includes("window.BOOTSTRAP_CONFIG") ||
+    !html.includes('type="module"') ||
+    !html.includes("</body>") ||
+    !html.includes('classList.remove("preload")')
+  ) {
+    throw new Error(
+      `Sanitized HTML lost critical app shell elements (len=${html.length}, bootstrap=${html.includes("window.BOOTSTRAP_CONFIG")}, module=${html.includes('type="module"')}, body=${html.includes("</body>")})!`,
+    );
+  }
+  for (const forbidden of ["HgWESkOz", "cdn.intergient.com/", "sdk.crazygames.com/", "googletagmanager.com/gtag", "cloudflareinsights.com/beacon"]) {
+    if (html.includes(forbidden)) {
+      throw new Error(`Sanitized HTML still contains stripped ad/tracker string: ${forbidden}`);
+    }
   }
   const assetsDir = path.join(ofDir, "static/assets");
   const workerFile = fs.readdirSync(assetsDir).find((f) => /^Worker\.worker-.*\.js$/.test(f));

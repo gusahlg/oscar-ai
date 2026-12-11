@@ -344,14 +344,19 @@ function stopAllAis(id?: number): number {
  * from the self-hosted HTML shell so Create Lobby works offline on the first click with ZERO ads.
  */
 function sanitizeLocalHtml(html: string, ruleset: "frontwars" | "openfront"): string {
-  let out = html;
-  // Remove obfuscated AdShield anti-adblock injector
-  out = out.replace(/<script\s+id="HgWESkOz"[\s\S]*?<\/script>/gi, "");
-  // Remove third-party ad/SDK/analytics loaders (Playwire RAMP, CrazyGames, Google Tag Manager, CF Beacon)
-  out = out.replace(
-    /<script[^>]*>[\s\S]*?(?:cdn\.intergient\.com\/|sdk\.crazygames\.com\/|googletagmanager\.com\/gtag|cloudflareinsights\.com\/beacon)[\s\S]*?<\/script>/gi,
-    "",
-  );
+  // Strip ONLY individual third-party ad/tracker <script> tags (per-tag callback guarantees we
+  // NEVER cross a </script> boundary or accidentally remove BOOTSTRAP_CONFIG / main app bundle!).
+  let out = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, (tag) => {
+    if (
+      /id=["']HgWESkOz["']/i.test(tag) ||
+      /(?:cdn\.intergient\.com\/|sdk\.crazygames\.com\/|googletagmanager\.com\/gtag|cloudflareinsights\.com\/beacon|challenges\.cloudflare\.com\/turnstile)/i.test(
+        tag,
+      )
+    ) {
+      return "";
+    }
+    return tag;
+  });
   // Pre-boot local offline shim + FrontWars rules flag + zero-ad CSS (runs BEFORE client bundle!)
   const fwFlag = ruleset === "frontwars" ? "globalThis.__FRONTWARS_RULES__=true;" : "";
   const localHead = `
@@ -360,8 +365,6 @@ ${fwFlag}
 (function(){
   try { localStorage.setItem("apiHost", window.location.origin + "/oscar-api"); } catch (e) {}
   window.adsEnabled = false;
-  window.__onPoki = true;
-  window.__loadThirdPartyScript = function() {};
   window.ramp = {
     que: [],
     passiveMode: true,
