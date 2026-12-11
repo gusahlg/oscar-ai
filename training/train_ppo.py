@@ -383,9 +383,14 @@ def hybrid_opening_replay_imitation(
                     op_merged["troops"][idx][active_r].float(),
                     op_merged["tn_needs_boat"][idx][active_r].bool(),
                 )
-                rl_m = rl[active_r].masked_fill(~cond_rm, -1e9)
-                loss_r = F.cross_entropy(rl_m, tgt_r[idx][active_r])
-                acc_r_acc += (rl_m.argmax(dim=-1) == tgt_r[idx][active_r]).float().mean()
+                tr_act = tgt_r[idx][active_r]
+                valid_r = cond_rm.gather(1, tr_act.unsqueeze(1)).squeeze(1)
+                if valid_r.any():
+                    rl_m = rl[active_r][valid_r].masked_fill(~cond_rm[valid_r], -1e9)
+                    loss_r = F.cross_entropy(rl_m, tr_act[valid_r])
+                    acc_r_acc += (rl_m.argmax(dim=-1) == tr_act[valid_r]).float().mean()
+                else:
+                    loss_r = torch.zeros((), device=device)
             else:
                 loss_r = torch.zeros((), device=device)
             loss_e = F.cross_entropy(el_m, tgt_e[idx])
@@ -509,9 +514,14 @@ def behavioral_cloning_warmstart(
                 cond_rm = compute_ratio_mask_batch(
                     tgt_m[idx][active_r], merged["troops"][idx][active_r].float(), merged["tn_needs_boat"][idx][active_r].bool()
                 )
-                rl_m = rl[active_r].masked_fill(~cond_rm, -1e9)
-                loss_r = F.cross_entropy(rl_m, tgt_r[idx][active_r])
-                acc_r_sum += (rl_m.argmax(dim=-1) == tgt_r[idx][active_r]).float().mean()
+                tr_act = tgt_r[idx][active_r]
+                valid_r = cond_rm.gather(1, tr_act.unsqueeze(1)).squeeze(1)
+                if valid_r.any():
+                    rl_m = rl[active_r][valid_r].masked_fill(~cond_rm[valid_r], -1e9)
+                    loss_r = F.cross_entropy(rl_m, tr_act[valid_r])
+                    acc_r_sum += (rl_m.argmax(dim=-1) == tr_act[valid_r]).float().mean()
+                else:
+                    loss_r = torch.tensor(0.0, device=device)
             else:
                 loss_r = torch.tensor(0.0, device=device)
             we = torch.where(tgt_e[idx] > 0, 2.5, 1.0)

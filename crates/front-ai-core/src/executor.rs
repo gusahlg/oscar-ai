@@ -1258,8 +1258,8 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
                     // Disciplined early compound-interest PvP -> Relentless mid/late conquest steamrolling!
                     let knockout = ratio > 2.3 && troops >= 25_000.0 && troop_ratio > 0.24;
                     let pressing_kill = my_out > q.troops * 0.55 && troop_ratio > 0.28;
-                    let dominant_crush = dominant && ratio > 1.30 && troop_ratio > 0.32 && post20_safe > 0.24;
-                    let strong_hammer = ratio > 1.40 && troop_ratio > 0.42 && post20_safe > 0.24;
+                    let dominant_crush = dominant && ratio > 1.30 && troop_ratio > 0.32 && post20_safe > 0.22;
+                    let strong_hammer = ratio > 1.42 && troop_ratio > 0.42 && post20_safe > 0.30;
                     let traitor_or_distracted = (q.is_traitor(sim.tick) || third_party > 0.25)
                         && ratio > 1.05
                         && troop_ratio > 0.36;
@@ -1401,6 +1401,15 @@ pub fn grandmaster_teacher_decision(sim: &GameSim, pid: PlayerId, obs: &Strategy
     }
     if !obs.mil_mask[mil_action] {
         mil_action = obs.mil_mask.iter().position(|&m| m).unwrap_or(0);
+    }
+    let cond_rm = crate::features::ratio_mask_for_mil(mil_action, troops, obs.tn_needs_boat);
+    if !cond_rm[ratio_action.min(NUM_RATIO_ACTIONS - 1)] {
+        ratio_action = cond_rm
+            .iter()
+            .enumerate()
+            .find_map(|(i, &ok)| if ok && i >= ratio_action { Some(i) } else { None })
+            .or_else(|| cond_rm.iter().rposition(|&ok| ok))
+            .unwrap_or(NUM_RATIO_ACTIONS - 1);
     }
 
     StrategyDecision {
