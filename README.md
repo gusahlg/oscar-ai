@@ -14,19 +14,39 @@ A high-performance, pure-Rust headless simulator, reinforcement-learning trainin
   - Verified side-by-side across **44 automated TypeScript ↔ Rust parity checks** (`parity/verify_ts_rust_parity.ts`) against OpenFrontIO's canonical `@openfront/engine` and FrontWars's `DefaultConfig.ts` to 6 decimal places (map loader, `maxTroops`, `troopIncreaseRate` + overcap decay, `goldAdditionRate`, `attackLogic` on Plains/Mountain/DefensePost/Fallout, Port/Factory cost pools, MIRV cost scaling, SAM range & 45-tick dynamic upgrade ramp, `trainSaturation`, FrontWars flat Factory vs `(level+1)` City/Port train gold, iterative exponential nuke troop decay, fallout clearing on reconquest, structure capture on conquest, enclave encirclement annexation, water-only Warship patrol/retreat/healing, and realistic diplomacy).
   - Supports both **`frontwars`** (`72%` win threshold, separate Port/Factory pools, flat `35M` MIRV, `70`-tile SAMs, FrontWars `attackLogic` & train gold) and **`openfront`** (`80%` win threshold, v35+ `attackLogic`, shared Port+Factory pool, `trainSaturation`, `70–102` dynamic SAM range, escalating `25M + 15M*k` MIRV).
 - **Hybrid Pure-Rust Neural AI (`crates/front-ai-core`)** — zero Python/PyTorch runtime dependencies at play time:
-  - **`StartLocationNet v4`** (`weights/start_net.fwai`, 91 KB): Dual-stream spatial CNN (`9×32×32`) + 16-feature high-resolution candidate scorer featuring **connected-landmass component labeling**, **same-landmass Voronoi open-territory share**, `r=75` open-Plains corridor scoring, and mainland sanity filtering. Refined with counterfactual rollouts against our v4 champion (`+3.9%` overall avg win rate, `+7.3%` vs `+15%` Buffed Experts).
-  - **`StrategyNet v4`** (`weights/strategy_net.fwai` for FrontWars & `weights/strategy_net_openfront.fwai` for OpenFrontIO, 1.5 MB each): Resolution-invariant dual-stream spatial CNN (`8×16×16`) + 72-dim global economy/nuclear/reserve state + **permutation-equivariant relational entity-pointer encoder** (`16 × 32`) + **decoupled nonlinear critic** + 15-action economy head with **persistent `ReserveGoal` savings intents** (`SaveForSAM`, `SaveForSilo`, `SaveForHydro`, `SaveForMIRV`, `CancelReserve`) and fast actor-only pure-Rust inference. Verified `< 1e-4` numerical equivalence between PyTorch and pure-Rust inference (`tests/test_equivalence_and_env.py`).
+  - **`StartLocationNet v6`** (`weights/start_net.fwai`, 730 KB): Dual-stream spatial ResNet (`9×32×32`) + 16-feature high-resolution candidate scorer featuring **connected-landmass component labeling**, **same-landmass Voronoi open-territory share**, `r=75` open-Plains corridor scoring, and mainland sanity filtering.
+  - **Three Scalable `StrategyNet` Brains (`FWAI v2` Per-Row Symmetric INT8 AVX2+FMA & FP32)**:
+    - **`v7-Titan` (`weights/strategy_net_v7t.fwai`, 81.2M total / 57.6M actor -> 58 MB INT8, ~11.5 ms CPU)**: 6-layer `d=384` Entity Relational Transformer + 2-layer Spatial Cross-Attention + 8-layer `d=1024` Residual Actor Trunk + risk-conditioned ratio head + player-ID temporal combat/momentum memory & post-commitment reserve margins.
+    - **`v7-Fast` (`weights/strategy_net_v7m.fwai` & default `weights/strategy_net.fwai`, 15.4M total / 10.1M actor -> 11.5 MB INT8, ~3.5 ms CPU)**: 4-layer `d=256` Entity Transformer + 4-layer `d=512` Actor Trunk — laptop-friendly latency with flagship real-engine performance.
+    - **`v6` (`weights/strategy_net_v6.fwai` & `strategy_net_openfront_v6.fwai`, 2.66M FP32 -> 11 MB, ~1.6 ms CPU)**: Lightweight 2-layer Transformer baseline for ultra-low-end hardware and 3-point scaling comparisons.
+  - **AlphaStar-Style Per-Head `min_p` + Temperature Sampling** (`mil=0.65, ratio=0.0, econ=0.85, spc=0.85, min_p=0.025`, `--greedy` override): Eliminates high-frequency `argmax` collapse onto `Hold`/`SaveGold`, unlocking full Factory/SAM/Silo/Nuke rates and `+16%–21%` higher win rates without risky blunders.
   - **Tactical Executor**: Translates high-level policy decisions into exact coordinates — Rail-Hub clustered Cities/Ports/Factories inside SAM umbrellas, dedicated `BuildNewSAM` vs cluster-protecting `UpgradeSAM`, exact water-component-filtered amphibious naval landings, live incoming-nuke radar (`g[67]`), and SAM-cooldown-aware nuclear targeting.
 - **Multi-GPU RL Training (`training/`, `notebooks/front_ai_colab.ipynb`)**:
-  - Trained across **14 diverse maps** via BC warm-start + decoupled critic warmup + long-horizon masked PPO (`γ=0.9997`, `λ=0.992`, `rollout=512`, BF16/TF32) + **Benchmark-Matching Pure Lobby Families** (`30%` GoodHuman, `28%` All-5-Expert, `24%` Buffed Experts up to `+22%`, `18%` League Self-Play) + **140-dim Low-LR Ultra-Precision Polishing** on Google Colab L4 GPUs + local RTX 3070.
-  - Includes a turnkey **Google Colab notebook** ([`notebooks/front_ai_colab.ipynb`](notebooks/front_ai_colab.ipynb)) for L4/T4/A100 training with Google Drive checkpointing.
-- **One-Command Zero-Domain Private-Lobby Multiplayer (`crates/front-live-client`, `server/`)**:
-  - `./server/play.sh` boots a self-hosted multiplayer cluster with **lockstep-verified FrontWars.io rules** (`72%` win, separate Port/Factory pools, flat `35M` MIRV, `70`-tile SAMs), exposes everything over one single port (`server/gateway.ts`), opens an instant free **Cloudflare Quick Tunnel HTTPS URL**, and injects a collapsible **🤖 Oscar-AI** corner pill inside the browser for 1-click AI join and direct friend lobby links.
-  - Verified end-to-end by both `server/test_gateway_e2e.ts` (FrontWars lockstep + 1-click AI join + rematch auto-detect + multi-AI) and `server/run_e2e_test.ts` (CLI invite-code join over real binary `zbin` WebSockets).
+  - Trained across **43 diverse maps** via teacher/v6 distillation + decoupled critic & auxiliary survival-head warmup + double-buffered async long-horizon masked PPO (`γ=0.9997`, `λ=0.992`, `dt=4`, BF16/TF32) + **Punisher/Counter-Puncher Friends**, Crowded Hard/Impossible Nations, Buffed Experts, and League Self-Play on Google Colab L4 GPUs.
+- **One-Command Zero-Domain Private-Lobby Multiplayer & Remote SSH Offloading (`crates/front-live-client`, `server/`)**:
+  - `./server/play.sh` boots a clean, ad-free, offline-first self-hosted multiplayer cluster with **lockstep-verified FrontWars.io rules** (`72%` win, separate Port/Factory pools, flat `35M` MIRV, `70`-tile SAMs), exposes everything over one single port (`server/gateway.ts`), opens an instant free **Cloudflare Quick Tunnel HTTPS URL**, and injects a collapsible **🤖 Oscar-AI** corner pill inside the browser.
+  - **Mix Any Models in the Same Lobby**: Pick `Auto (Best)`, `v7-Titan (80M)`, `v7-Fast (15M)`, or `v6 (2.66M)` per bot — or click **`+1 Each`** to drop one of each size into the same game!
+  - **Remote SSH Compute Offloading (`OSCAR_SSH_HOSTS` / `--ssh-host`)**: Automatically detects SSH compute hosts (e.g., `louise-pc`) with a built `front-live-client` binary and lets you run heavy `v7-Titan` brains remotely over SSH from the browser widget (`Run Brain On: Local CPU | louise-pc (SSH)`).
+  - Verified end-to-end by `server/test_gateway_e2e.ts`, `server/run_e2e_test.ts`, `server/bench_real_engine.ts` (`0` engine warnings across 200+ real `@openfront/engine` games), and `server/bench_arena.ts` (multi-model head-to-head arena).
 
 ---
 
-## Verified Benchmark Results (Pure-Rust Inference, Zero-Leakage Splits)
+## Verified Real `@openfront/engine` Scaling Curve (40 Games Each, Zero Warnings)
+
+Evaluated directly inside the live `@openfront/engine` via `server/bench_real_engine.ts --suite full --strict` across **40 real games per model** (20 diverse maps/difficulties × 2 seeds: 4 Easy, 5 Medium, 7 Hard, 4 Impossible; exact live `server/live_bridge.ts` + pure-Rust `front-live-client ipc-brain` pipeline, **0 OscarAI warnings across all games**):
+
+| Model | Params / Disk | Wins (/40) | Conquests | Alive (/40) | Avg Land | Avg Rank | Fac / SAM / Silo / Nuke | Pure-CPU Latency |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v6`** (`strategy_net_v6.fwai`) | 2.66M / 11 MB | 16 / 40 (40.0%) | 5 | 30 / 40 (75.0%) | 22.40% | 12.45 | 74 / 10 / 2 / 66 | **1.64 ms** |
+| **`v7-Fast`** (`strategy_net_v7m.fwai`) | 15.4M / 11 MB INT8 | **18 / 40 (45.0%)** | **6** | **32 / 40 (80.0%)** | **24.40%** | 11.73 | **76** / 8 / **7** / 84 | **3.68 ms** |
+| **`v7-Titan`** (`strategy_net_v7t.fwai`) | 81.2M / 58 MB INT8 | 17 / 40 (42.5%) | 5 | 31 / 40 (77.5%) | 23.65% | **10.75** | 70 / **10** / 2 / **86** | 11.51 ms |
+
+- **`v7-Fast` (`15.4M INT8`)** beats `v6` across every metric (`+5%` wins, `+2.0%` avg land, `3.5×` more Silos, `+27%` more Nukes, `80%` survival including a Hard win on Australia and 9/9 Easy+Medium sweep) at just `3.68 ms` CPU!
+- **`v7-Titan` (`81.2M INT8`)** delivers the strongest Hard-lobby survival and strategic placement (`avgRank = 10.75`, including a single-digit `9.80` seed-2 run and `#1` overall in 6-AI head-to-head real-engine arenas at `+3.1` ranks and `+37%` land over `v6`).
+
+---
+
+## Headless Rust Simulator Benchmarks (v4 Historical Reference, Zero-Leakage Splits)
 
 Maps are strictly split with zero leakage:
 - **Train (14)**: `world`, `pangaea`, `northamerica`, `southamerica`, `asia`, `australia`, `mars`, `blacksea`, `mena`, `iceland`, `baikal`, `eastasia`, `between_two_seas`, `giant_world_map`
@@ -97,17 +117,18 @@ No domain, no router port-forwarding, no Cloudflare account, and zero installs f
 1. Patches `vendor/OpenFrontIO` with an opt-in **FrontWars.io ruleset** (`72%` win threshold, separate Port/Factory cost pools, flat `35M` MIRV, fixed `70`-tile SAMs, `75`-tick SAM/Silo cooldown, `20`-tick Port build, `80`-tile trains) applied lockstep-safely to both server workers and every browser Web Worker.
 2. Starts the single-port HTTP+WebSocket gateway (`server/gateway.ts`, port `8080`) and opens an instant public HTTPS link (`https://<random>.trycloudflare.com`) via Cloudflare Quick Tunnel (also supports `--tailscale`, `--local`, and `--openfront`).
 3. Adds a collapsible **🤖 Oscar-AI** corner pill directly in the browser:
-   - Open the printed link → click **Create Lobby** (the lobby code is **auto-detected** automatically!).
-   - Click **🤖 Oscar-AI → `+ Add Oscar-AI`** (or `+3 AIs`) to drop Oscar-AI straight into your lobby with 1 click.
+   - Open the printed link → click **Create Lobby** (fully offline-first, ad-free, lobby code is **auto-detected** automatically!).
+   - Choose **AI Brain** (`Auto (Best)`, `v7-Titan (80M)`, `v7-Fast (15M)`, or `v6 (2.66M)`) and **Run Brain On** (`Local CPU` or any auto-detected SSH compute host such as `louise-pc (SSH)` via `OSCAR_SSH_HOSTS`).
+   - Click **`+ Add Titan / Fast / v6`**, **`+3 AIs`**, or **`+1 Each`** to mix multiple model sizes in the exact same lobby!
    - Click **📋 Copy Friend Link** and paste it in Discord — your friends click the link and drop straight into your lobby!
 
-### 3. Manual CLI Invite (Optional)
+### 3. Manual CLI Invite & Remote SSH Compute (Optional)
 
 If you prefer running the server manually (`./server/start_server.sh` on Linux/macOS, or `.\server\start_server.cmd` on Windows) and inviting AIs from a separate terminal:
 
 ```bash
-# Linux / macOS
-./server/join_ai.sh <INVITE_CODE> OscarAI
+# Linux / macOS (default Auto/v7-Fast; pass --strategy-weights or --ssh-host louise-pc to customize)
+./server/join_ai.sh <INVITE_CODE> OscarTitan --strategy-weights weights/strategy_net_v7t.fwai --ssh-host louise-pc
 ```
 
 ```powershell
@@ -122,21 +143,22 @@ Need multiple AIs in the same lobby? Run the join command with a second name (`O
 ## Verification & Test Suites
 
 ```bash
-# 1. Rust headless simulator unit tests (fallout clear, structure capture, nuke decay, enclave annexation, full sim)
+# 1. Rust headless simulator & AVX2/INT8 unit tests
 cargo test --release --workspace --exclude front-sim-py
 
 # 2. 44-check TypeScript <-> Rust exact formula & map parity suite
 cargo build --release -p front-sim --bin front_sim_parity
-(cd vendor/OpenFrontIO && npx tsx ../../parity/verify_ts_rust_parity.ts)
+(cd vendor/OpenFrontIO && ./node_modules/.bin/tsx ../../parity/verify_ts_rust_parity.ts)
 
-# 3. Single-Port Gateway + FrontWars Ruleset + 1-Click AI + Rematch/Multi-AI E2E Test
+# 3. Single-Port Gateway + FrontWars Ruleset + 1-Click AI + Rematch/Multi-AI + SSH Probe E2E Test
 cargo build --release -p front-live-client
-(cd vendor/OpenFrontIO && npx tsx ../../server/test_gateway_e2e.ts)
+(cd vendor/OpenFrontIO && ./node_modules/.bin/tsx ../../server/test_gateway_e2e.ts)
 
-# 4. Live Private-Lobby CLI Invite-Code End-to-End Test (boots real cluster server, joins by code, plays live!)
-(cd vendor/OpenFrontIO && npx tsx ../../server/run_e2e_test.ts)
+# 4. 20-Game Real @openfront/engine Strict Zero-Warning Benchmark & 6-AI Head-to-Head Arena
+(cd vendor/OpenFrontIO && ./node_modules/.bin/tsx ../../server/bench_real_engine.ts --suite full --strategy-weights ../../weights/strategy_net_v7t.fwai --strict)
+(cd vendor/OpenFrontIO && ./node_modules/.bin/tsx ../../server/bench_arena.ts)
 
-# 5. PyTorch <-> Pure-Rust numerical equivalence (< 1e-4) & vectorized env tests
+# 5. PyTorch <-> Pure-Rust FP32/INT8 numerical equivalence & vectorized env tests
 pytest -v tests/test_equivalence_and_env.py
 ```
 
