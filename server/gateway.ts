@@ -160,13 +160,13 @@ function listAvailableModels(ruleset: "frontwars" | "openfront"): ModelOption[] 
       : ["strategy_net_v6.fwai", "strategy_net.fwai", "strategy_net_openfront.fwai"],
   );
   const bestPath =
+    v7tPath ||
+    v7mPath ||
     pickFirst(
       isOf
         ? ["strategy_net_openfront.fwai", "strategy_net.fwai"]
         : ["strategy_net.fwai", "strategy_net_openfront.fwai"],
     ) ||
-    v7tPath ||
-    v7mPath ||
     v6Path ||
     path.join(wdir, "strategy_net.fwai");
 
