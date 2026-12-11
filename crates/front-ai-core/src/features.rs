@@ -1,11 +1,14 @@
 use front_sim::{rules, GameSim, PlayerId, PlayerType, Ruleset, TerrainType, UnitType};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-pub const GLOBAL_DIM: usize = 80;
+pub const GLOBAL_DIM: usize = 112;
 pub const MAX_ENTITIES: usize = 16;
-pub const ENTITY_DIM: usize = 38;
-pub const MAP_CH: usize = 10;
+pub const ENTITY_DIM: usize = 48;
+pub const MAP_CH: usize = 12;
 pub const MAP_GRID: usize = 16;
+pub const V6_GLOBAL_DIM: usize = 80;
+pub const V6_ENTITY_DIM: usize = 38;
+pub const V6_MAP_CH: usize = 10;
 pub const V5_GLOBAL_DIM: usize = 72;
 pub const V5_ENTITY_DIM: usize = 32;
 pub const V5_MAP_CH: usize = 8;
@@ -92,8 +95,21 @@ pub enum ReserveGoal {
     MIRV,
 }
 
-/// Per-agent runtime controller state (identical across training, league self-play, eval, and live client!).
+pub const HIST_LEN: usize = 12;
+
+/// Player-ID-keyed temporal combat & momentum memory (immune to Top-16 slot permutation!).
 #[derive(Debug, Clone, Copy, Default)]
+pub struct PlayerHistEntry {
+    pub tiles_ema: f32,
+    pub troops_ema: f32,
+    pub last_attacked_by_me_tick: u32,
+    pub target_tiles_at_my_attack: f32,
+    pub last_attacked_me_tick: u32,
+    pub last_seen_tick: u32,
+}
+
+/// Per-agent runtime controller state (identical across training, league self-play, eval, and live client!).
+#[derive(Debug, Clone, Default)]
 pub struct AgentRuntimeState {
     pub reserve_goal: ReserveGoal,
     pub reserve_start_tick: u32,
@@ -102,12 +118,27 @@ pub struct AgentRuntimeState {
     pub prev_gold_earned: u64,
     pub prev_gold_tick: u32,
     pub recent_gold_per_tick: f32,
+    // v7 Temporal & Commitment-Risk Memory (keyed by decision ring & PlayerId!)
+    pub hist_cursor: usize,
+    pub hist_count: usize,
+    pub own_tiles_hist: [f32; HIST_LEN],
+    pub own_tr_hist: [f32; HIST_LEN],
+    pub commit_hist: [f32; HIST_LEN],
+    pub pending_commit_troops: f32,
+    pub last_attack_tick: u32,
+    pub last_counter_punch_tick: u32,
+    pub prev_incoming_count: u16,
+    pub land_eff_ema: f32,
+    pub last_hist_tick: u32,
+    pub player_hist: HashMap<PlayerId, PlayerHistEntry>,
     // Episode telemetry counters
     pub reserves_started: u32,
     pub reserves_completed: u32,
     pub reserves_cancelled: u32,
+    pub factories_built: u32,
     pub sams_built: u32,
     pub silos_built: u32,
+    pub atoms_fired: u32,
     pub hydro_fired: u32,
     pub mirv_fired: u32,
 }
@@ -117,7 +148,26 @@ impl AgentRuntimeState {
         *self = Self::default();
     }
 
-    /// Idempotent per-tick refresh of recent gold income EMA and invalid/expired reserve cleanup.
+    /// Record an outgoing offensive troop commitment (called identically in training, eval, and live client!).
+    pub fn record_offensive_commit(
+        &mut self,
+        target_id: PlayerId,
+        sent_troops: f64,
+        target_tiles: u32,
+        tick: u32,
+    ) {
+        self.pending_commit_troops += sent_troops as f32;
+        self.last_attack_tick = tick;
+        if target_id != 0 {
+            let e = self.player_hist.entry(target_id).or_default();
+            if tick >= e.last_attacked_by_me_tick.saturating_add(24) || e.target_tiles_at_my_attack <= 0.0 {
+                e.target_tiles_at_my_attack = target_tiles as f32;
+            }
+            e.last_attacked_by_me_tick = tick;
+        }
+    }
+
+    /// Idempotent per-tick refresh of recent gold income EMA, combat memory ring, and invalid/expired reserve cleanup.
     pub fn refresh_before_obs(&mut self, sim: &GameSim, pid: PlayerId) {
         let p = &sim.players[pid as usize];
         if !p.alive {
@@ -140,6 +190,69 @@ impl AgentRuntimeState {
             self.prev_gold_tick = sim.tick;
         }
 
+        // Update temporal history ring & per-player EMAs once per new tick
+        if sim.tick > self.last_hist_tick {
+            let max_t = sim.max_troops(pid).max(1.0) as f32;
+            let cur_tiles = p.num_tiles_owned as f32;
+            let cur_tr = (p.troops as f32 / max_t).clamp(0.0, 1.5);
+            let committed_now = self.pending_commit_troops;
+            self.pending_commit_troops = 0.0;
+
+            if self.hist_count > 0 {
+                let prev_idx = (self.hist_cursor + HIST_LEN - 1) % HIST_LEN;
+                let prev_tiles = self.own_tiles_hist[prev_idx];
+                let prev_commit = self.commit_hist[prev_idx];
+                if prev_commit > 500.0 {
+                    let eff = ((cur_tiles - prev_tiles) / (prev_commit / 10_000.0).max(0.1)).clamp(-2.0, 2.0) / 2.0;
+                    self.land_eff_ema = 0.75 * self.land_eff_ema + 0.25 * eff;
+                }
+            }
+
+            let slot = self.hist_cursor;
+            self.own_tiles_hist[slot] = cur_tiles;
+            self.own_tr_hist[slot] = cur_tr;
+            self.commit_hist[slot] = committed_now;
+            self.hist_cursor = (slot + 1) % HIST_LEN;
+            self.hist_count = (self.hist_count + 1).min(HIST_LEN);
+
+            let inc_cnt = sim
+                .attacks
+                .iter()
+                .filter(|a| a.active && a.target == pid && a.attacker != 0)
+                .count() as u16;
+            if inc_cnt > self.prev_incoming_count
+                && self.last_attack_tick > 0
+                && sim.tick <= self.last_attack_tick.saturating_add(40)
+            {
+                self.last_counter_punch_tick = sim.tick;
+            }
+            self.prev_incoming_count = inc_cnt;
+
+            // Update per-player combat & momentum history keyed by PlayerId
+            for a in &sim.attacks {
+                if a.active && a.target == pid && a.attacker != 0 {
+                    self.player_hist.entry(a.attacker).or_default().last_attacked_me_tick = sim.tick;
+                }
+            }
+            for q in sim.players.iter().skip(1) {
+                if !q.alive || q.id == pid || q.player_type == PlayerType::Bot {
+                    continue;
+                }
+                let e = self.player_hist.entry(q.id).or_default();
+                let qt = q.num_tiles_owned as f32;
+                let qtr = q.troops as f32;
+                if e.last_seen_tick == 0 {
+                    e.tiles_ema = qt;
+                    e.troops_ema = qtr;
+                } else {
+                    e.tiles_ema = 0.80 * e.tiles_ema + 0.20 * qt;
+                    e.troops_ema = 0.80 * e.troops_ema + 0.20 * qtr;
+                }
+                e.last_seen_tick = sim.tick;
+            }
+            self.last_hist_tick = sim.tick;
+        }
+
         if self.reserve_goal != ReserveGoal::None {
             let ready_silos = sim
                 .structures
@@ -157,8 +270,8 @@ impl AgentRuntimeState {
 
             let prereq_ok = match self.reserve_goal {
                 ReserveGoal::None => true,
-                ReserveGoal::SAM => cities >= 2 && sams < 6,
-                ReserveGoal::Silo => cities >= 2 && silos < 4,
+                ReserveGoal::SAM => cities >= 2 && sams < 12,
+                ReserveGoal::Silo => cities >= 2 && silos < 8,
                 ReserveGoal::Hydro => ready_silos > 0,
                 ReserveGoal::MIRV => ready_silos > 0 && cities >= 5,
             };
@@ -570,6 +683,112 @@ pub fn extract_strategy_obs_with_state(
     g[79] = ((incoming_boat_troops / troops.max(100.0)) / 3.0).min(1.5) as f32;
 
     // =========================================================================
+    // New v7 Mid-Game Commitment-Risk, Local-Front Exposure & Temporal Features (g[80..112])!
+    // Directly gives the policy & ratio head post-send reserve vs bordering threats + combat memory!
+    // =========================================================================
+    let mut hostile_nbr_troops: Vec<(f64, PlayerId)> = Vec::new();
+    let mut sum_hostile_border_troops = 0.0f64;
+    let mut strongest_nbr_land_growth = 0.0f32;
+    for (&nid, _) in &nbrs {
+        if nid == 0 || sim.is_allied(pid, nid) {
+            continue;
+        }
+        let nq = &sim.players[nid as usize];
+        if !nq.alive || nq.player_type == PlayerType::Bot {
+            continue;
+        }
+        hostile_nbr_troops.push((nq.troops, nid));
+        sum_hostile_border_troops += nq.troops;
+        if let Some(he) = state.player_hist.get(&nid) {
+            let g_rate = ((nq.num_tiles_owned as f32 - he.tiles_ema) / he.tiles_ema.max(50.0)).clamp(-1.0, 1.0);
+            if g_rate > strongest_nbr_land_growth {
+                strongest_nbr_land_growth = g_rate;
+            }
+        }
+    }
+    hostile_nbr_troops.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let strongest_hostile_nbr = hostile_nbr_troops.first().map(|x| x.0).unwrap_or(0.0);
+    let top2_hostile_nbr_sum = hostile_nbr_troops.iter().take(2).map(|x| x.0).sum::<f64>();
+
+    // g[80..85]: post-send reserve vs strongest hostile neighbor for each ratio bucket
+    // g[85..90]: post-send reserve vs top-2 hostile neighbors sum for each ratio bucket
+    // g[90..95]: post-send troop/cap ratio for each ratio bucket
+    for (ri, &rb) in RATIO_BUCKETS.iter().enumerate() {
+        let rem = troops * (1.0 - rb);
+        g[80 + ri] = if strongest_hostile_nbr > 100.0 {
+            ((rem / strongest_hostile_nbr).min(3.0) / 3.0) as f32
+        } else {
+            1.0
+        };
+        g[85 + ri] = if top2_hostile_nbr_sum > 100.0 {
+            ((rem / top2_hostile_nbr_sum).min(3.0) / 3.0) as f32
+        } else {
+            1.0
+        };
+        g[90 + ri] = (rem / max_t).clamp(0.0, 1.5) as f32;
+    }
+    g[95] = ((sum_hostile_border_troops / troops.max(100.0)).min(6.0) / 6.0) as f32;
+    g[96] = ((top2_hostile_nbr_sum / troops.max(100.0)).min(6.0) / 6.0) as f32;
+    g[97] = ((hostile_nbr_troops.len() as f32) / 6.0).min(1.5);
+    // g[98] filled right after Top-16 selection (unrepresented hostile border threat!)
+
+    // Temporal momentum & commitment accounting from ring buffer
+    let hist_back = |steps_ago: usize| -> (f32, f32) {
+        if state.hist_count == 0 {
+            return (p.num_tiles_owned as f32, troop_ratio as f32);
+        }
+        let back = steps_ago.min(state.hist_count);
+        let idx = (state.hist_cursor + HIST_LEN - back) % HIST_LEN;
+        (state.own_tiles_hist[idx], state.own_tr_hist[idx])
+    };
+    let (tiles_4, tr_4) = hist_back(4);
+    let (tiles_12, tr_12) = hist_back(12);
+    let cur_t_f = p.num_tiles_owned as f32;
+    g[99] = ((cur_t_f - tiles_4) / cur_t_f.max(50.0)).clamp(-1.0, 1.0);
+    g[100] = ((cur_t_f - tiles_12) / cur_t_f.max(50.0)).clamp(-1.0, 1.0);
+    g[101] = ((troop_ratio as f32) - tr_4).clamp(-1.0, 1.0);
+    g[102] = ((troop_ratio as f32) - tr_12).clamp(-1.0, 1.0);
+    let mut c4 = 0.0f32;
+    let mut c12 = 0.0f32;
+    for b in 1..=state.hist_count.min(12) {
+        let idx = (state.hist_cursor + HIST_LEN - b) % HIST_LEN;
+        let v = state.commit_hist[idx];
+        c12 += v;
+        if b <= 4 {
+            c4 += v;
+        }
+    }
+    g[103] = (c4 / (max_t as f32)).min(3.0) / 3.0;
+    g[104] = (c12 / (max_t as f32)).min(4.0) / 4.0;
+    g[105] = if state.last_counter_punch_tick > 0 && sim.tick <= state.last_counter_punch_tick + 60 {
+        1.0 - ((sim.tick - state.last_counter_punch_tick) as f32 / 60.0)
+    } else {
+        0.0
+    };
+    let retreating_troops: f64 = sim
+        .attacks
+        .iter()
+        .filter(|a| a.active && a.attacker == pid && a.retreating)
+        .map(|a| a.troops)
+        .sum();
+    let own_boat_troops: f64 = sim
+        .boats
+        .iter()
+        .filter(|b| b.alive && b.owner == pid)
+        .map(|b| b.troops as f64)
+        .sum();
+    g[106] = (retreating_troops / max_t).min(1.5) as f32;
+    g[107] = (own_boat_troops / max_t).min(1.5) as f32;
+    g[108] = strongest_nbr_land_growth;
+    g[109] = ((p.owned_count(UnitType::DefensePost) as f32) / 4.0).min(1.5);
+    g[110] = if state.last_attack_tick > 0 {
+        ((sim.tick.saturating_sub(state.last_attack_tick) as f32) / 100.0).min(1.0)
+    } else {
+        1.0
+    };
+    g[111] = state.land_eff_ema.clamp(-1.0, 1.0);
+
+    // =========================================================================
     // Select Top-16 Entities with GUARANTEED quotas:
     //  - Up to 2 top global non-bot leaders (NEVER starved on 50-player maps!)
     //  - Up to 3 top active attackers (+ overflow attackers prioritized in fill!)
@@ -800,7 +1019,104 @@ pub fn extract_strategy_obs_with_state(
         e[35] = (q.owned_count(UnitType::Warship) as f32 / 4.0).min(2.0);
         e[36] = (q_boats_at_me / troops.max(100.0)).min(3.0) as f32;
         e[37] = if q_nuke_ready { 1.0 } else { 0.0 };
+
+        // New v7 entity combat-memory, post-send exposure & fortification features (e[38..48])!
+        let (q_land_g, q_tr_g, recent_my_atk, atk_prog, recent_their_atk) =
+            if let Some(he) = state.player_hist.get(&eid) {
+                let lg = ((q.num_tiles_owned as f32 - he.tiles_ema) / he.tiles_ema.max(50.0)).clamp(-1.0, 1.0);
+                let tg = ((q.troops as f32 - he.troops_ema) / he.troops_ema.max(500.0)).clamp(-1.0, 1.0);
+                let my_a = if he.last_attacked_by_me_tick > 0 && sim.tick <= he.last_attacked_by_me_tick + 60 {
+                    1.0 - ((sim.tick - he.last_attacked_by_me_tick) as f32 / 60.0)
+                } else {
+                    0.0
+                };
+                let prog = if my_a > 0.0 && he.target_tiles_at_my_attack > 1.0 {
+                    ((he.target_tiles_at_my_attack - q.num_tiles_owned as f32)
+                        / he.target_tiles_at_my_attack.max(50.0))
+                    .clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                let their_a = if he.last_attacked_me_tick > 0 && sim.tick <= he.last_attacked_me_tick + 80 {
+                    1.0 - ((sim.tick - he.last_attacked_me_tick) as f32 / 80.0)
+                } else {
+                    0.0
+                };
+                (lg, tg, my_a, prog, their_a)
+            } else {
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            };
+        // Remaining reserve vs ALL OTHER hostile bordering neighbors if we commit 48% or 20% to this target!
+        let other_hostile_troops = if shared_b > 0 && !sim.is_allied(pid, eid) && q.player_type != PlayerType::Bot {
+            (sum_hostile_border_troops - q.troops).max(0.0)
+        } else {
+            sum_hostile_border_troops
+        };
+        let post48_vs_others = if other_hostile_troops > 100.0 {
+            (((troops * 0.52) / other_hostile_troops).min(3.0) / 3.0) as f32
+        } else {
+            1.0
+        };
+        let post20_vs_others = if other_hostile_troops > 100.0 {
+            (((troops * 0.80) / other_hostile_troops).min(3.0) / 3.0) as f32
+        } else {
+            1.0
+        };
+        let q_tr_ratio = (q.troops / q_max_t).clamp(0.0, 1.5) as f32;
+        let q_out_troops: f64 = sim
+            .attacks
+            .iter()
+            .filter(|a| a.active && a.attacker == eid)
+            .map(|a| a.troops)
+            .sum();
+        let overextended = if q_tr_ratio < 0.36 || q_out_troops > q.troops * 0.55 {
+            1.0
+        } else {
+            0.0
+        };
+        // Sample border DefensePost/terrain ruggedness around their centroid/structures
+        let q_border_dp_frac = if shared_b > 0 && q_dps > 0 {
+            (q_dps as f32 / 3.0).min(1.0)
+        } else {
+            0.0
+        };
+        let q_rugged = if shared_b > 0 && !q.border_tiles.is_empty() {
+            let stp = (q.border_tiles.len() / 24).max(1);
+            let mut mnt = 0u32;
+            let mut tot = 0u32;
+            for &bt in q.border_tiles.iter().step_by(stp) {
+                tot += 1;
+                match sim.map.terrain_type(bt) {
+                    TerrainType::Mountain => mnt += 2,
+                    TerrainType::Highland => mnt += 1,
+                    _ => {}
+                }
+            }
+            (mnt as f32 / (2 * tot.max(1)) as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        e[38] = q_land_g;
+        e[39] = q_tr_g;
+        e[40] = recent_my_atk;
+        e[41] = atk_prog;
+        e[42] = recent_their_atk;
+        e[43] = q_border_dp_frac;
+        e[44] = post48_vs_others;
+        e[45] = post20_vs_others;
+        e[46] = q_rugged;
+        e[47] = overextended;
     }
+
+    // Fill g[98]: hostile bordering threat NOT represented in Top-16 entity slots
+    let mut omitted_hostile_troops = 0.0f64;
+    for &(nt, nid) in &hostile_nbr_troops {
+        if !entity_ids.iter().enumerate().any(|(i, &id)| entity_valid[i] && id == nid) {
+            omitted_hostile_troops += nt;
+        }
+    }
+    g[98] = ((omitted_hostile_troops / troops.max(100.0)).min(4.0) / 4.0) as f32;
 
     // =========================================================================
     // 10 x 16 x 16 Spatial Map Summary (channels 0..8 identical to v5; 8=allies, 9=enemy SAM/Silo!)
@@ -885,6 +1201,25 @@ pub fn extract_strategy_obs_with_state(
         if map_grid[0 * mgg + ci] < 0.08 {
             map_grid[0 * mgg + ci] = 0.08;
         }
+    }
+    // New v7 spatial channels (10 = active hostile incoming threat heat, 11 = hostile border army density!)
+    for a in &sim.attacks {
+        if a.active && a.target == pid && a.attacker != 0 {
+            let (ax, ay) = sim.players[a.attacker as usize].centroid();
+            let cx = (((ax as usize) * mg) / w.max(1)).min(mg - 1);
+            let cy = (((ay as usize) * mg) / h.max(1)).min(mg - 1);
+            let ci = cy * mg + cx;
+            map_grid[10 * mgg + ci] =
+                (map_grid[10 * mgg + ci] + (a.troops / troops.max(100.0)) as f32).min(3.0);
+        }
+    }
+    for &(nt, nid) in &hostile_nbr_troops {
+        let (nx, ny) = sim.players[nid as usize].centroid();
+        let cx = (((nx as usize) * mg) / w.max(1)).min(mg - 1);
+        let cy = (((ny as usize) * mg) / h.max(1)).min(mg - 1);
+        let ci = cy * mg + cx;
+        map_grid[11 * mgg + ci] =
+            (map_grid[11 * mgg + ci] + (nt / troops.max(100.0)) as f32).min(3.0);
     }
 
     // =========================================================================
@@ -1071,9 +1406,9 @@ pub fn extract_strategy_obs_with_state(
                 if has_interior_spot || has_ready_silo {
                     econ_mask[8] = true;
                 }
-            } else if cities >= 2 && silos < 4 {
+            } else if cities >= 2 && silos < 8 {
                 let est_ticks = ((silo_cost - gold) as f64) / inc_rate;
-                if gold >= 300_000 || est_ticks <= 260.0 {
+                if gold >= 250_000 || est_ticks <= 280.0 {
                     econ_mask[8] = true;
                 }
             }
@@ -1082,9 +1417,9 @@ pub fn extract_strategy_obs_with_state(
                 if front_sim::bots::find_best_sam_tile(sim, pid).is_some() || has_ready_sam {
                     econ_mask[9] = true;
                 }
-            } else if cities >= 3 && sams < 6 {
+            } else if (cities >= 2 && enemy_silos_total > 0 || cities >= 3) && sams < 12 {
                 let est_ticks = ((sam_cost - gold) as f64) / inc_rate;
-                if gold >= 450_000 || est_ticks <= 320.0 {
+                if gold >= 400_000 || est_ticks <= 340.0 {
                     econ_mask[9] = true;
                 }
             }
@@ -1106,16 +1441,16 @@ pub fn extract_strategy_obs_with_state(
                 econ_mask[11] = true;
             }
             // Action 12: Initiate ReserveHydrogenBomb (when ready silo exists and fundable in reasonable time!)
-            if ready_silos > 0 && cities >= 4 && gold < hydro_cost {
+            if ready_silos > 0 && cities >= 3 && gold < hydro_cost {
                 let est_ticks = ((hydro_cost - gold) as f64) / inc_rate;
-                if gold >= 1_200_000 || est_ticks <= 450.0 {
+                if gold >= 1_000_000 || est_ticks <= 500.0 {
                     econ_mask[12] = true;
                 }
             }
             // Action 13: Initiate ReserveMIRV
-            if ready_silos > 0 && cities >= 7 && gold < mirv_cost {
+            if ready_silos > 0 && cities >= 6 && gold < mirv_cost {
                 let est_ticks = ((mirv_cost - gold) as f64) / inc_rate;
-                if gold >= 8_000_000 || est_ticks <= 700.0 {
+                if gold >= 7_000_000 || est_ticks <= 750.0 {
                     econ_mask[13] = true;
                 }
             }

@@ -252,6 +252,7 @@ pub fn execute_strategy_decision_with_state(
                         };
                         if sim.apply_action(pid, a.clone()) {
                             executed.push(a);
+                            state.atoms_fired += 1;
                         }
                     }
                 }
@@ -477,7 +478,9 @@ pub fn execute_strategy_decision_with_state(
                     if let Some(a) = econ_act {
                         if sim.apply_action(pid, a.clone()) {
                             executed.push(a);
-                            if dec.econ_action == 8 {
+                            if dec.econ_action == 5 || dec.econ_action == 6 {
+                                state.factories_built += 1;
+                            } else if dec.econ_action == 8 {
                                 state.silos_built += 1;
                                 if state.reserve_goal == ReserveGoal::Silo {
                                     state.complete_reserve();
@@ -535,11 +538,14 @@ pub fn execute_strategy_decision_with_state(
                 // Standard Land Attack on Entity slot
                 let slot = dec.mil_action - 2;
                 if obs.entity_valid[slot] && send_troops >= 100 {
+                    let target = obs.entity_ids[slot];
+                    let t_tiles = sim.players[target as usize].num_tiles_owned;
                     let a = GameAction::Attack {
-                        target: obs.entity_ids[slot],
+                        target,
                         troops: send_troops,
                     };
                     if sim.apply_action(pid, a.clone()) {
+                        state.record_offensive_commit(target, send_troops as f64, t_tiles, sim.tick);
                         executed.push(a);
                     }
                 }
@@ -551,20 +557,25 @@ pub fn execute_strategy_decision_with_state(
                 let slot = dec.mil_action - 18;
                 if obs.entity_valid[slot] && send_troops >= 100 {
                     let target = obs.entity_ids[slot];
+                    let t_tiles = sim.players[target as usize].num_tiles_owned;
                     let enc = obs.entities[slot][17];
-                    let a = if enc > 0.35 && enc < 0.85 && obs.mil_mask[1] && sim.players[target as usize].player_type == PlayerType::Bot {
-                        // Wrap around bot through Terra Nullius to trigger FREE 20-tick enclave annexation!
-                        GameAction::Attack {
-                            target: 0,
-                            troops: (send_troops / 2).max(150),
-                        }
+                    let (eff_target, eff_troops) = if enc > 0.35
+                        && enc < 0.85
+                        && obs.mil_mask[1]
+                        && sim.players[target as usize].player_type == PlayerType::Bot
+                    {
+                        (0, (send_troops / 2).max(150))
                     } else {
-                        GameAction::Attack {
-                            target,
-                            troops: send_troops,
-                        }
+                        (target, send_troops)
+                    };
+                    let a = GameAction::Attack {
+                        target: eff_target,
+                        troops: eff_troops,
                     };
                     if sim.apply_action(pid, a.clone()) {
+                        if eff_target != 0 {
+                            state.record_offensive_commit(eff_target, eff_troops as f64, t_tiles, sim.tick);
+                        }
                         executed.push(a);
                     }
                 }
@@ -574,12 +585,14 @@ pub fn execute_strategy_decision_with_state(
                 let slot = dec.mil_action - 34;
                 if obs.entity_valid[slot] && send_troops >= 300 {
                     let target = obs.entity_ids[slot];
+                    let t_tiles = sim.players[target as usize].num_tiles_owned;
                     if let Some(dst_tile) = find_best_naval_landing_tile(sim, pid, target) {
                         let a = GameAction::BoatAttack {
                             dst_tile,
                             troops: send_troops,
                         };
                         if sim.apply_action(pid, a.clone()) {
+                            state.record_offensive_commit(target, send_troops as f64, t_tiles, sim.tick);
                             executed.push(a);
                         }
                     }

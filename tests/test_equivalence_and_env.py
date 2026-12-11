@@ -20,6 +20,7 @@ from models import (
     StartLocationNetV6,
     StrategyNet,
     StrategyNetV6,
+    StrategyNetV7,
     export_fwai,
 )
 
@@ -64,11 +65,16 @@ def test_start_net_v5_and_v6_pytorch_rust_equivalence() -> None:
     _check_start_net_equiv(StartLocationNetV6(), "start_v6")
 
 
-def _check_strategy_net_equiv(model: torch.nn.Module, name: str) -> None:
+def _check_strategy_net_equiv(
+    model: torch.nn.Module,
+    name: str,
+    quantize_q8: bool = False,
+    actor_only: bool = False,
+) -> None:
     model.eval()
     with tempfile.TemporaryDirectory() as td:
         wpath = Path(td) / f"{name}.fwai"
-        export_fwai(model, wpath)
+        export_fwai(model, wpath, quantize_q8=quantize_q8, actor_only=actor_only)
 
         g = torch.randn(1, GLOBAL_DIM, dtype=torch.float32)
         e = torch.randn(1, 16, ENTITY_DIM, dtype=torch.float32)
@@ -90,7 +96,7 @@ def _check_strategy_net_equiv(model: torch.nn.Module, name: str) -> None:
                 spc_m[1 + 64 + k] = False
 
         with torch.no_grad():
-            if isinstance(model, StrategyNetV6):
+            if isinstance(model, (StrategyNetV6, StrategyNetV7)):
                 ml, rl, el, sl, v = model(
                     g, e, ev, mg, mil_mask=torch.from_numpy(mil_m).unsqueeze(0)
                 )
@@ -105,33 +111,46 @@ def _check_strategy_net_equiv(model: torch.nn.Module, name: str) -> None:
             mg[0].numpy(),
         )
 
-        # Compare only legal/valid logits (invalid entity slots are -inf in Rust v6!)
+        # Compare only legal/valid logits (invalid entity slots are -inf in Rust v6/v7!)
+        tol = 3e-2 if quantize_q8 else 1e-4
         diffs = {
             "mil": float(np.max(np.abs(ml[0].numpy()[mil_m] - np.asarray(rs["mil_logits"])[mil_m]))),
             "ratio": float(np.max(np.abs(rl[0].numpy() - np.asarray(rs["ratio_logits"])))),
             "econ": float(np.max(np.abs(el[0].numpy() - np.asarray(rs["econ_logits"])))),
             "special": float(np.max(np.abs(sl[0].numpy()[spc_m] - np.asarray(rs["special_logits"])[spc_m]))),
-            "value": abs(float(v[0].item()) - float(rs["value"])),
         }
+        if not actor_only:
+            diffs["value"] = abs(float(v[0].item()) - float(rs["value"]))
         for k, d in diffs.items():
-            assert d < 1e-4, f"{name} PyTorch vs Rust mismatch on {k}: {d}"
+            assert d < tol, f"{name} PyTorch vs Rust mismatch on {k}: {d} (tol={tol})"
 
-        assert int(rs["greedy_mil"]) == int(np.where(mil_m, ml[0].numpy(), -1e9).argmax())
-        assert int(rs["greedy_ratio"]) == int(rl[0].numpy().argmax())
-        assert int(rs["greedy_econ"]) == int(el[0].numpy().argmax())
-        assert int(rs["greedy_special"]) == int(np.where(spc_m, sl[0].numpy(), -1e9).argmax())
+        if not quantize_q8:
+            assert int(rs["greedy_mil"]) == int(np.where(mil_m, ml[0].numpy(), -1e9).argmax())
+            assert int(rs["greedy_ratio"]) == int(rl[0].numpy().argmax())
+            assert int(rs["greedy_econ"]) == int(el[0].numpy().argmax())
+            assert int(rs["greedy_special"]) == int(np.where(spc_m, sl[0].numpy(), -1e9).argmax())
 
-        if isinstance(model, StrategyNetV6):
-            lat = front_sim_py.bench_strategy_latency_ms(str(wpath), 40)
-            assert lat["is_v6"] is True
-            print(f"\n[StrategyNetV6 Rust CPU latency] p50={lat['p50_ms']:.2f}ms p95={lat['p95_ms']:.2f}ms")
+        if isinstance(model, (StrategyNetV6, StrategyNetV7)):
+            lat = front_sim_py.bench_strategy_latency_ms(str(wpath), 20)
+            if isinstance(model, StrategyNetV7):
+                assert lat["is_v7"] is True
+            else:
+                assert lat["is_v6"] is True
+            print(f"\n[{name} Rust CPU latency] p50={lat['p50_ms']:.2f}ms p95={lat['p95_ms']:.2f}ms")
 
 
-def test_strategy_net_v5_and_v6_pytorch_rust_equivalence() -> None:
+def test_strategy_net_v5_v6_v7_pytorch_rust_equivalence() -> None:
     torch.manual_seed(456)
     _check_strategy_net_equiv(StrategyNet(), "strategy_v5")
     torch.manual_seed(457)
     _check_strategy_net_equiv(StrategyNetV6(), "strategy_v6")
+    torch.manual_seed(458)
+    m7m = StrategyNetV7("v7m")
+    _check_strategy_net_equiv(m7m, "strategy_v7m_f32", quantize_q8=False, actor_only=False)
+    _check_strategy_net_equiv(m7m, "strategy_v7m_q8_actor", quantize_q8=True, actor_only=True)
+    torch.manual_seed(459)
+    m7t = StrategyNetV7("v7t")
+    _check_strategy_net_equiv(m7t, "strategy_v7t_q8_actor", quantize_q8=True, actor_only=True)
 
 
 def test_vec_env_and_masks() -> None:
@@ -163,4 +182,30 @@ def test_vec_env_and_masks() -> None:
     assert tm.shape == (40,)
     assert np.all(np.isfinite(t_obs["global"]))
     stats = env.pop_episode_stats()
-    assert "sams_built" in stats and "reserves_started" in stats and "friends_eps" in stats
+    assert "sams_built" in stats and "factories_built" in stats and "punisher_eps" in stats
+
+    # Verify persistent EvalVecEnv (GPU-batched evaluation harness)
+    ev_env = front_sim_py.EvalVecEnv(
+        map_dirs=["vendor/OpenFrontIO/resources/maps/pangaea"],
+        variant="map16x",
+        max_dim=100,
+        ruleset="frontwars",
+        seed=123,
+    )
+    e_obs, n_act = ev_env.start_suite(
+        num_games=4,
+        opponent_tier=6,
+        opponent_buff=1.0,
+        num_humans=3,
+        num_bots=6,
+        max_ticks=80,
+        decision_ticks=4,
+        seed=123,
+    )
+    assert n_act == 4
+    while n_act > 0:
+        z = np.zeros(n_act, dtype=np.int64)
+        e_obs, n_act = ev_env.step_suite(z, z, z, z)
+    metrics = ev_env.get_metrics()
+    assert metrics["games"] == 4
+    assert "avg_factories" in metrics and "avg_atoms" in metrics

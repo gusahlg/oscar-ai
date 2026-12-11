@@ -47,6 +47,8 @@ interface ActiveAi {
   id: number;
   code: string;
   name: string;
+  modelId: string;
+  modelLabel: string;
   ruleset: string;
   status: "joining" | "lobby" | "running" | "exited";
   startedAt: number;
@@ -55,9 +57,16 @@ interface ActiveAi {
   proc: ChildProcess;
 }
 
+interface ModelOption {
+  id: string;
+  label: string;
+  path: string;
+}
+
 const args = parseArgs();
 let dynamicPublicUrl = args.publicUrl;
 let autoJoinCount = 0; // Optional 0..4: automatically spawn N Oscar-AI bots whenever a private lobby is created
+let selectedModelId = "auto"; // "auto" | "v7t" | "v7m" | "v6"
 const activeAis = new Map<number, ActiveAi>();
 let nextAiId = 1;
 let lastLobbyCode = "";
@@ -79,15 +88,56 @@ function lobbyWorkerPath(code: string): string {
   return `/w${wIdx}/game/${code}`;
 }
 
-function pickStrategyWeights(ruleset: "frontwars" | "openfront"): string {
-  const fw = path.join(repoRoot, "weights/strategy_net.fwai");
-  const of = path.join(repoRoot, "weights/strategy_net_openfront.fwai");
-  if (ruleset === "openfront" && fs.existsSync(of)) return of;
-  if (fs.existsSync(fw)) return fw;
-  return of;
+function listAvailableModels(ruleset: "frontwars" | "openfront"): ModelOption[] {
+  const wdir = path.join(repoRoot, "weights");
+  const isOf = ruleset === "openfront";
+  const pickFirst = (candidates: string[]): string | null => {
+    for (const rel of candidates) {
+      const full = path.join(wdir, rel);
+      if (fs.existsSync(full)) return full;
+    }
+    return null;
+  };
+  const v7tPath = pickFirst(
+    isOf
+      ? ["strategy_net_openfront_v7t.fwai", "strategy_net_v7t.fwai"]
+      : ["strategy_net_v7t.fwai", "strategy_net_openfront_v7t.fwai"],
+  );
+  const v7mPath = pickFirst(
+    isOf
+      ? ["strategy_net_openfront_v7m.fwai", "strategy_net_v7m.fwai"]
+      : ["strategy_net_v7m.fwai", "strategy_net_openfront_v7m.fwai"],
+  );
+  const v6Path = pickFirst(
+    isOf
+      ? ["strategy_net_openfront_v6.fwai", "strategy_net_openfront.fwai", "strategy_net_v6.fwai", "strategy_net.fwai"]
+      : ["strategy_net_v6.fwai", "strategy_net.fwai", "strategy_net_openfront.fwai"],
+  );
+  const bestPath =
+    pickFirst(
+      isOf
+        ? ["strategy_net_openfront.fwai", "strategy_net.fwai"]
+        : ["strategy_net.fwai", "strategy_net_openfront.fwai"],
+    ) ||
+    v7tPath ||
+    v7mPath ||
+    v6Path ||
+    path.join(wdir, "strategy_net.fwai");
+
+  const opts: ModelOption[] = [{ id: "auto", label: "Auto (Best)", path: bestPath }];
+  if (v7tPath) opts.push({ id: "v7t", label: "v7-Titan (80M)", path: v7tPath });
+  if (v7mPath) opts.push({ id: "v7m", label: "v7-Fast (15M)", path: v7mPath });
+  if (v6Path) opts.push({ id: "v6", label: "v6 (2.66M)", path: v6Path });
+  return opts;
 }
 
-function spawnOscarAi(code: string, customName?: string): ActiveAi {
+function resolveModelOption(ruleset: "frontwars" | "openfront", modelId?: string): ModelOption {
+  const opts = listAvailableModels(ruleset);
+  const wanted = (modelId || selectedModelId || "auto").toLowerCase();
+  return opts.find((o) => o.id === wanted) || opts[0];
+}
+
+function spawnOscarAi(code: string, customName?: string, modelId?: string): ActiveAi {
   const cleanCode = code.trim().replace(/^.*\/w\d+\//, "").replace(/[?#].*$/, "");
   if (!/^[A-Za-z0-9_-]{4,32}$/.test(cleanCode)) {
     throw new Error(`Invalid lobby invite code: '${code}'`);
@@ -96,16 +146,25 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
   const runningForCode = [...activeAis.values()].filter(
     (a) => a.code === cleanCode && a.status !== "exited",
   ).length;
+  const chosenModel = resolveModelOption(args.ruleset, modelId);
+  const defaultPrefix =
+    chosenModel.id === "v7t"
+      ? "OscarTitan"
+      : chosenModel.id === "v7m"
+        ? "OscarFast"
+        : chosenModel.id === "v6"
+          ? "OscarV6"
+          : "OscarAI";
   const name =
     customName && customName.trim().length > 0
       ? customName.trim().slice(0, 20)
       : runningForCode === 0
-        ? "OscarAI"
-        : `OscarAI_${runningForCode + 1}`;
+        ? defaultPrefix
+        : `${defaultPrefix}_${runningForCode + 1}`;
 
   const rustBin = rustBinaryPath(repoRoot, "front-live-client");
   const startWeights = path.join(repoRoot, "weights/start_net.fwai");
-  const strategyWeights = pickStrategyWeights(args.ruleset);
+  const strategyWeights = chosenModel.path;
   const joinScript = path.join(repoRoot, "server/join_lobby.ts");
 
   const childEnv: NodeJS.ProcessEnv = {
@@ -146,6 +205,8 @@ function spawnOscarAi(code: string, customName?: string): ActiveAi {
     id,
     code: cleanCode,
     name,
+    modelId: chosenModel.id,
+    modelLabel: chosenModel.label,
     ruleset: args.ruleset,
     status: "joining",
     startedAt: Date.now(),
@@ -332,6 +393,12 @@ ${fwFlag}
         <button id="oscar-add3" style="background:#0f766e;color:#fff;border:none;border-radius:7px;padding:7px 10px;font-weight:700;cursor:pointer;">+3 AIs</button>
       </div>
       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;background:rgba(2,6,23,0.6);border:1px solid #1e293b;border-radius:7px;padding:5px 8px;">
+        <span style="font-size:11px;color:#cbd5e1;">AI Brain:</span>
+        <select id="oscar-model" style="background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:5px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;">
+          <option value="auto">Auto (Best)</option>
+        </select>
+      </div>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;background:rgba(2,6,23,0.6);border:1px solid #1e293b;border-radius:7px;padding:5px 8px;">
         <span style="font-size:11px;color:#cbd5e1;">Auto-add on Create Lobby:</span>
         <select id="oscar-autojoin" style="background:#0f172a;color:#38bdf8;border:1px solid #334155;border-radius:5px;padding:2px 6px;font-size:11px;font-weight:700;cursor:pointer;">
           <option value="0">Off</option>
@@ -354,10 +421,12 @@ ${fwFlag}
 
     const codeInput = panel.querySelector("#oscar-code");
     const statusEl = panel.querySelector("#oscar-status");
+    const modelSel = panel.querySelector("#oscar-model");
     const autoJoinSel = panel.querySelector("#oscar-autojoin");
     let open = false;
     let latestLobbyPath = "";
     let serverPublicUrl = "";
+    let lastModelsSig = "";
 
     function setOpen(v) {
       open = v;
@@ -366,6 +435,15 @@ ${fwFlag}
     }
     pill.onclick = () => setOpen(!open);
     panel.querySelector("#oscar-close").onclick = () => setOpen(false);
+    modelSel.onchange = async () => {
+      try {
+        await fetch("/oscar-ai/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ modelId: modelSel.value || "auto" }),
+        });
+      } catch (e) {}
+    };
     autoJoinSel.onchange = async () => {
       try {
         await fetch("/oscar-ai/config", {
@@ -395,6 +473,18 @@ ${fwFlag}
         const detected = urlCode || data.lastLobbyCode || "";
         latestLobbyPath = data.lastLobbyPath || (urlCode ? window.location.pathname : "");
         serverPublicUrl = (data.publicUrl || "").replace(/\\/+$/, "");
+        if (Array.isArray(data.availableModels) && !modelSel.matches(":focus")) {
+          const sig = data.availableModels.map(m => m.id + ":" + m.label).join("|");
+          if (sig !== lastModelsSig) {
+            lastModelsSig = sig;
+            modelSel.innerHTML = data.availableModels
+              .map(m => \`<option value="\${m.id}">\${m.label}</option>\`)
+              .join("");
+          }
+          if (typeof data.selectedModelId === "string") {
+            modelSel.value = data.selectedModelId;
+          }
+        }
         if (typeof data.autoJoinCount === "number" && !autoJoinSel.matches(":focus")) {
           autoJoinSel.value = String(data.autoJoinCount);
         }
@@ -434,7 +524,7 @@ ${fwFlag}
         const r = await fetch("/oscar-ai/join", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, count }),
+          body: JSON.stringify({ code, count, modelId: modelSel.value || "auto" }),
         });
         const d = await r.json();
         if (!r.ok) statusEl.textContent = "Error: " + (d.error || r.status);
@@ -530,6 +620,7 @@ const server = http.createServer(async (req, res) => {
 
   // Built-in Oscar-AI Control Endpoints
   if (pathname === "/oscar-ai/status" && req.method === "GET") {
+    const models = listAvailableModels(args.ruleset).map(({ id, label }) => ({ id, label }));
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(
       JSON.stringify({
@@ -538,6 +629,8 @@ const server = http.createServer(async (req, res) => {
         lastLobbyPath,
         publicUrl: dynamicPublicUrl,
         autoJoinCount,
+        selectedModelId,
+        availableModels: models,
         activeAIs: [...activeAis.values()].map(({ proc: _p, ...rest }) => rest),
       }),
     );
@@ -550,8 +643,13 @@ const server = http.createServer(async (req, res) => {
         autoJoinCount = Math.max(0, Math.min(4, Math.floor(body.autoJoinCount)));
         console.log(`[gateway] Set autoJoinCount=${autoJoinCount}`);
       }
+      if (typeof body.modelId === "string") {
+        const resolved = resolveModelOption(args.ruleset, body.modelId);
+        selectedModelId = resolved.id;
+        console.log(`[gateway] Set selectedModelId=${selectedModelId} (${resolved.label})`);
+      }
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, autoJoinCount }));
+      res.end(JSON.stringify({ ok: true, autoJoinCount, selectedModelId }));
     } catch {
       res.writeHead(400, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "invalid json" }));
@@ -606,11 +704,19 @@ const server = http.createServer(async (req, res) => {
       const code = String(body.code || lastLobbyCode || "").trim();
       const count = Math.max(1, Math.min(8, Number(body.count ?? 1)));
       const name = typeof body.name === "string" ? body.name : undefined;
+      const modelId = typeof body.modelId === "string" ? body.modelId : undefined;
       const spawned = [];
       for (let i = 0; i < count; i++) {
         const botName = name && count === 1 ? name : name ? `${name}_${i + 1}` : undefined;
-        const entry = spawnOscarAi(code, botName);
-        spawned.push({ id: entry.id, name: entry.name, code: entry.code, status: entry.status });
+        const entry = spawnOscarAi(code, botName, modelId);
+        spawned.push({
+          id: entry.id,
+          name: entry.name,
+          modelId: entry.modelId,
+          modelLabel: entry.modelLabel,
+          code: entry.code,
+          status: entry.status,
+        });
       }
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, spawned }));

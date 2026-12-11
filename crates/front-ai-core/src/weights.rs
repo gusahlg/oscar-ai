@@ -7,11 +7,17 @@ use std::path::Path;
 
 pub const FWAI_MAGIC: &[u8; 4] = b"FWAI";
 pub const FWAI_VERSION: u32 = 1;
+pub const FWAI_VERSION_V2: u32 = 2;
+pub const DTYPE_F32: u8 = 0;
+pub const DTYPE_Q8_ROW: u8 = 1;
 
 #[derive(Debug, Clone)]
 pub struct Tensor {
     pub shape: Vec<usize>,
     pub data: Vec<f32>,
+    /// Optional per-row symmetric INT8 storage (`FWAI v2`): `(q_data [rows*cols], row_scales [rows])`.
+    /// Dequantized value is `(q_data[r*cols + c] as f32) * row_scales[r]`.
+    pub q8: Option<(Vec<i8>, Vec<f32>)>,
 }
 
 impl Tensor {
@@ -24,7 +30,31 @@ impl Tensor {
             expected,
             data.len()
         );
-        Ok(Self { shape, data })
+        Ok(Self {
+            shape,
+            data,
+            q8: None,
+        })
+    }
+
+    pub fn to_f32(&self) -> Vec<f32> {
+        if !self.data.is_empty() {
+            return self.data.clone();
+        }
+        if let Some((ref q, ref scales)) = self.q8 {
+            let rows = scales.len().max(1);
+            let cols = q.len() / rows;
+            let mut out = vec![0.0f32; q.len()];
+            for r in 0..rows {
+                let sc = scales[r];
+                let off = r * cols;
+                for c in 0..cols {
+                    out[off + c] = (q[off + c] as f32) * sc;
+                }
+            }
+            return out;
+        }
+        Vec::new()
     }
 }
 
@@ -44,8 +74,13 @@ impl WeightStore {
             bail!("Invalid FWAI magic header in {}", path.display());
         }
         let ver = r.read_u32::<LittleEndian>()?;
-        if ver != FWAI_VERSION {
-            bail!("Unsupported FWAI version {} (expected {})", ver, FWAI_VERSION);
+        if ver != FWAI_VERSION && ver != FWAI_VERSION_V2 {
+            bail!(
+                "Unsupported FWAI version {} (expected {} or {})",
+                ver,
+                FWAI_VERSION,
+                FWAI_VERSION_V2
+            );
         }
         let num = r.read_u32::<LittleEndian>()? as usize;
         let mut tensors = HashMap::with_capacity(num);
@@ -62,9 +97,36 @@ impl WeightStore {
                 shape.push(d);
                 total *= d;
             }
-            let mut data = vec![0f32; total];
-            r.read_f32_into::<LittleEndian>(&mut data)?;
-            tensors.insert(name, Tensor { shape, data });
+            let dtype = if ver == FWAI_VERSION_V2 {
+                r.read_u8()?
+            } else {
+                DTYPE_F32
+            };
+            match dtype {
+                DTYPE_F32 => {
+                    let mut data = vec![0f32; total];
+                    r.read_f32_into::<LittleEndian>(&mut data)?;
+                    tensors.insert(name, Tensor { shape, data, q8: None });
+                }
+                DTYPE_Q8_ROW => {
+                    anyhow::ensure!(!shape.is_empty(), "Q8_ROW tensor '{}' has empty shape", name);
+                    let rows = shape[0];
+                    let mut scales = vec![0f32; rows];
+                    r.read_f32_into::<LittleEndian>(&mut scales)?;
+                    let mut raw = vec![0u8; total];
+                    r.read_exact(&mut raw)?;
+                    let q: Vec<i8> = raw.into_iter().map(|b| b as i8).collect();
+                    tensors.insert(
+                        name,
+                        Tensor {
+                            shape,
+                            data: Vec::new(),
+                            q8: Some((q, scales)),
+                        },
+                    );
+                }
+                other => bail!("Unsupported FWAI v2 tensor dtype {} for '{}'", other, name),
+            }
         }
         Ok(Self { tensors })
     }
@@ -457,12 +519,309 @@ pub fn matmul_batch_into(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn load_i8x8_as_f32(ptr: *const i8) -> std::arch::x86_64::__m256 {
+    use std::arch::x86_64::*;
+    let v8 = _mm_loadl_epi64(ptr as *const __m128i);
+    let v32 = _mm256_cvtepi8_epi32(v8);
+    _mm256_cvtepi32_ps(v32)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matvec_q8_avx2_fma(
+    weight_q: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    use std::arch::x86_64::*;
+    let wp = weight_q.as_ptr();
+    let xp = x.as_ptr();
+    let k8 = (in_dim / 8) * 8;
+    let mut o = 0usize;
+    while o + 4 <= out_dim {
+        let r0 = wp.add(o * in_dim);
+        let r1 = r0.add(in_dim);
+        let r2 = r1.add(in_dim);
+        let r3 = r2.add(in_dim);
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < k8 {
+            let xv = _mm256_loadu_ps(xp.add(k));
+            a0 = _mm256_fmadd_ps(load_i8x8_as_f32(r0.add(k)), xv, a0);
+            a1 = _mm256_fmadd_ps(load_i8x8_as_f32(r1.add(k)), xv, a1);
+            a2 = _mm256_fmadd_ps(load_i8x8_as_f32(r2.add(k)), xv, a2);
+            a3 = _mm256_fmadd_ps(load_i8x8_as_f32(r3.add(k)), xv, a3);
+            k += 8;
+        }
+        let mut s0 = hsum256_ps(a0);
+        let mut s1 = hsum256_ps(a1);
+        let mut s2 = hsum256_ps(a2);
+        let mut s3 = hsum256_ps(a3);
+        while k < in_dim {
+            let xv = *xp.add(k);
+            s0 += (*r0.add(k) as f32) * xv;
+            s1 += (*r1.add(k) as f32) * xv;
+            s2 += (*r2.add(k) as f32) * xv;
+            s3 += (*r3.add(k) as f32) * xv;
+            k += 1;
+        }
+        out[o] = bias[o] + s0 * scales[o];
+        out[o + 1] = bias[o + 1] + s1 * scales[o + 1];
+        out[o + 2] = bias[o + 2] + s2 * scales[o + 2];
+        out[o + 3] = bias[o + 3] + s3 * scales[o + 3];
+        o += 4;
+    }
+    while o < out_dim {
+        let r0 = wp.add(o * in_dim);
+        let mut a0 = _mm256_setzero_ps();
+        let mut k = 0usize;
+        while k < k8 {
+            a0 = _mm256_fmadd_ps(load_i8x8_as_f32(r0.add(k)), _mm256_loadu_ps(xp.add(k)), a0);
+            k += 8;
+        }
+        let mut s0 = hsum256_ps(a0);
+        while k < in_dim {
+            s0 += (*r0.add(k) as f32) * *xp.add(k);
+            k += 1;
+        }
+        out[o] = bias[o] + s0 * scales[o];
+        o += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn matmul_batch_q8_avx2_fma(
+    weight_q: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    x_batch: &[f32],
+    out_batch: &mut [f32],
+    n_batch: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    use std::arch::x86_64::*;
+    let wp = weight_q.as_ptr();
+    let xp = x_batch.as_ptr();
+    let op = out_batch.as_mut_ptr();
+    let k8 = (in_dim / 8) * 8;
+
+    let mut b = 0usize;
+    while b + 4 <= n_batch {
+        let x0p = xp.add(b * in_dim);
+        let x1p = x0p.add(in_dim);
+        let x2p = x1p.add(in_dim);
+        let x3p = x2p.add(in_dim);
+        let o0p = op.add(b * out_dim);
+        let o1p = o0p.add(out_dim);
+        let o2p = o1p.add(out_dim);
+        let o3p = o2p.add(out_dim);
+
+        let mut o = 0usize;
+        while o + 2 <= out_dim {
+            let r0 = wp.add(o * in_dim);
+            let r1 = r0.add(in_dim);
+            let mut c00 = _mm256_setzero_ps();
+            let mut c01 = _mm256_setzero_ps();
+            let mut c02 = _mm256_setzero_ps();
+            let mut c03 = _mm256_setzero_ps();
+            let mut c10 = _mm256_setzero_ps();
+            let mut c11 = _mm256_setzero_ps();
+            let mut c12 = _mm256_setzero_ps();
+            let mut c13 = _mm256_setzero_ps();
+
+            let mut k = 0usize;
+            while k < k8 {
+                let xv0 = _mm256_loadu_ps(x0p.add(k));
+                let xv1 = _mm256_loadu_ps(x1p.add(k));
+                let xv2 = _mm256_loadu_ps(x2p.add(k));
+                let xv3 = _mm256_loadu_ps(x3p.add(k));
+
+                let w0 = load_i8x8_as_f32(r0.add(k));
+                c00 = _mm256_fmadd_ps(w0, xv0, c00);
+                c01 = _mm256_fmadd_ps(w0, xv1, c01);
+                c02 = _mm256_fmadd_ps(w0, xv2, c02);
+                c03 = _mm256_fmadd_ps(w0, xv3, c03);
+
+                let w1 = load_i8x8_as_f32(r1.add(k));
+                c10 = _mm256_fmadd_ps(w1, xv0, c10);
+                c11 = _mm256_fmadd_ps(w1, xv1, c11);
+                c12 = _mm256_fmadd_ps(w1, xv2, c12);
+                c13 = _mm256_fmadd_ps(w1, xv3, c13);
+                k += 8;
+            }
+            let mut s00 = hsum256_ps(c00);
+            let mut s01 = hsum256_ps(c01);
+            let mut s02 = hsum256_ps(c02);
+            let mut s03 = hsum256_ps(c03);
+            let mut s10 = hsum256_ps(c10);
+            let mut s11 = hsum256_ps(c11);
+            let mut s12 = hsum256_ps(c12);
+            let mut s13 = hsum256_ps(c13);
+            while k < in_dim {
+                let x0 = *x0p.add(k);
+                let x1 = *x1p.add(k);
+                let x2 = *x2p.add(k);
+                let x3 = *x3p.add(k);
+                let w0 = *r0.add(k) as f32;
+                let w1 = *r1.add(k) as f32;
+                s00 += w0 * x0;
+                s01 += w0 * x1;
+                s02 += w0 * x2;
+                s03 += w0 * x3;
+                s10 += w1 * x0;
+                s11 += w1 * x1;
+                s12 += w1 * x2;
+                s13 += w1 * x3;
+                k += 1;
+            }
+            let sc0 = scales[o];
+            let sc1 = scales[o + 1];
+            let b0 = bias[o];
+            let b1 = bias[o + 1];
+            *o0p.add(o) = b0 + s00 * sc0;
+            *o1p.add(o) = b0 + s01 * sc0;
+            *o2p.add(o) = b0 + s02 * sc0;
+            *o3p.add(o) = b0 + s03 * sc0;
+            *o0p.add(o + 1) = b1 + s10 * sc1;
+            *o1p.add(o + 1) = b1 + s11 * sc1;
+            *o2p.add(o + 1) = b1 + s12 * sc1;
+            *o3p.add(o + 1) = b1 + s13 * sc1;
+            o += 2;
+        }
+        while o < out_dim {
+            let r0 = wp.add(o * in_dim);
+            let sc0 = scales[o];
+            let b0 = bias[o];
+            let mut s = [0.0f32; 4];
+            let xps = [x0p, x1p, x2p, x3p];
+            for bi in 0..4 {
+                let mut a0 = _mm256_setzero_ps();
+                let mut k = 0usize;
+                while k < k8 {
+                    a0 = _mm256_fmadd_ps(load_i8x8_as_f32(r0.add(k)), _mm256_loadu_ps(xps[bi].add(k)), a0);
+                    k += 8;
+                }
+                let mut acc = hsum256_ps(a0);
+                while k < in_dim {
+                    acc += (*r0.add(k) as f32) * *xps[bi].add(k);
+                    k += 1;
+                }
+                s[bi] = b0 + acc * sc0;
+            }
+            *o0p.add(o) = s[0];
+            *o1p.add(o) = s[1];
+            *o2p.add(o) = s[2];
+            *o3p.add(o) = s[3];
+            o += 1;
+        }
+        b += 4;
+    }
+    while b < n_batch {
+        let xb = &x_batch[b * in_dim..(b + 1) * in_dim];
+        let ob = &mut out_batch[b * out_dim..(b + 1) * out_dim];
+        matvec_q8_avx2_fma(weight_q, scales, bias, xb, ob, out_dim, in_dim);
+        b += 1;
+    }
+}
+
+pub fn matvec_q8_into(
+    weight_q: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    assert!(weight_q.len() >= out_dim * in_dim);
+    assert!(scales.len() >= out_dim);
+    assert!(bias.len() >= out_dim);
+    assert!(x.len() >= in_dim);
+    assert!(out.len() >= out_dim);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe {
+                matvec_q8_avx2_fma(weight_q, scales, bias, x, out, out_dim, in_dim);
+            }
+            return;
+        }
+    }
+    for o in 0..out_dim {
+        let row = &weight_q[o * in_dim..(o + 1) * in_dim];
+        let mut s = 0.0f32;
+        for k in 0..in_dim {
+            s += (row[k] as f32) * x[k];
+        }
+        out[o] = bias[o] + s * scales[o];
+    }
+}
+
+pub fn matmul_batch_q8_into(
+    weight_q: &[i8],
+    scales: &[f32],
+    bias: &[f32],
+    x_batch: &[f32],
+    out_batch: &mut [f32],
+    n_batch: usize,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    if n_batch == 0 {
+        return;
+    }
+    assert!(weight_q.len() >= out_dim * in_dim);
+    assert!(scales.len() >= out_dim);
+    assert!(bias.len() >= out_dim);
+    assert!(x_batch.len() >= n_batch * in_dim);
+    assert!(out_batch.len() >= n_batch * out_dim);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            unsafe {
+                matmul_batch_q8_avx2_fma(
+                    weight_q, scales, bias, x_batch, out_batch, n_batch, out_dim, in_dim,
+                );
+            }
+            return;
+        }
+    }
+    for b in 0..n_batch {
+        matvec_q8_into(
+            weight_q,
+            scales,
+            bias,
+            &x_batch[b * in_dim..(b + 1) * in_dim],
+            &mut out_batch[b * out_dim..(b + 1) * out_dim],
+            out_dim,
+            in_dim,
+        );
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum LinearWeights {
+    F32(Vec<f32>),
+    Q8 { data: Vec<i8>, scales: Vec<f32> },
+}
+
 #[derive(Debug, Clone)]
 pub struct LinearLayer {
     pub in_dim: usize,
     pub out_dim: usize,
-    /// Row-major `[out_dim, in_dim]` (matches PyTorch `nn.Linear.weight`)
-    pub weight: Vec<f32>,
+    /// Row-major `[out_dim, in_dim]` (FP32 or per-row symmetric INT8)
+    pub weight: LinearWeights,
     pub bias: Vec<f32>,
 }
 
@@ -472,30 +831,55 @@ impl LinearLayer {
         let b = store.get(&format!("{}.bias", prefix))?;
         anyhow::ensure!(w.shape.len() == 2 && b.shape.len() == 1);
         anyhow::ensure!(w.shape[0] == b.shape[0]);
+        let weight = if let Some((ref q, ref scales)) = w.q8 {
+            LinearWeights::Q8 {
+                data: q.clone(),
+                scales: scales.clone(),
+            }
+        } else {
+            LinearWeights::F32(w.data.clone())
+        };
         Ok(Self {
             out_dim: w.shape[0],
             in_dim: w.shape[1],
-            weight: w.data.clone(),
-            bias: b.data.clone(),
+            weight,
+            bias: b.to_f32(),
         })
     }
 
     #[inline]
     pub fn forward_into(&self, x: &[f32], out: &mut [f32]) {
-        matvec_into(&self.weight, &self.bias, x, out, self.out_dim, self.in_dim);
+        match &self.weight {
+            LinearWeights::F32(w) => matvec_into(w, &self.bias, x, out, self.out_dim, self.in_dim),
+            LinearWeights::Q8 { data, scales } => {
+                matvec_q8_into(data, scales, &self.bias, x, out, self.out_dim, self.in_dim)
+            }
+        }
     }
 
     #[inline]
     pub fn forward_batch_into(&self, x_batch: &[f32], n_batch: usize, out_batch: &mut [f32]) {
-        matmul_batch_into(
-            &self.weight,
-            &self.bias,
-            x_batch,
-            out_batch,
-            n_batch,
-            self.out_dim,
-            self.in_dim,
-        );
+        match &self.weight {
+            LinearWeights::F32(w) => matmul_batch_into(
+                w,
+                &self.bias,
+                x_batch,
+                out_batch,
+                n_batch,
+                self.out_dim,
+                self.in_dim,
+            ),
+            LinearWeights::Q8 { data, scales } => matmul_batch_q8_into(
+                data,
+                scales,
+                &self.bias,
+                x_batch,
+                out_batch,
+                n_batch,
+                self.out_dim,
+                self.in_dim,
+            ),
+        }
     }
 
     #[inline]
@@ -520,7 +904,7 @@ impl EmbeddingLayer {
         Ok(Self {
             num_embeddings: w.shape[0],
             dim: w.shape[1],
-            weight: w.data.clone(),
+            weight: w.to_f32(),
         })
     }
 
@@ -681,8 +1065,8 @@ impl LayerNormLayer {
         let b = store.get(&format!("{}.bias", prefix))?;
         Ok(Self {
             dim: w.shape[0],
-            weight: w.data.clone(),
-            bias: b.data.clone(),
+            weight: w.to_f32(),
+            bias: b.to_f32(),
             eps: 1e-5,
         })
     }
@@ -735,8 +1119,8 @@ impl Conv2dLayer {
             stride,
             pad,
             dilation,
-            weight: w.data.clone(),
-            bias: b.data.clone(),
+            weight: w.to_f32(),
+            bias: b.to_f32(),
         })
     }
 
@@ -916,23 +1300,51 @@ mod tests {
             let layer = LinearLayer {
                 in_dim,
                 out_dim,
-                weight: weight.clone(),
+                weight: LinearWeights::F32(weight.clone()),
+                bias: bias.clone(),
+            };
+            // Also verify Q8_ROW AVX2+FMA matches dequantized scalar reference to < 1e-3!
+            let mut q_data = vec![0i8; out_dim * in_dim];
+            let mut scales = vec![0.0f32; out_dim];
+            for o in 0..out_dim {
+                let row = &weight[o * in_dim..(o + 1) * in_dim];
+                let max_a = row.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let sc = if max_a > 0.0 { max_a / 127.0 } else { 1.0 };
+                scales[o] = sc;
+                for k in 0..in_dim {
+                    q_data[o * in_dim + k] = (row[k] / sc).round().clamp(-127.0, 127.0) as i8;
+                }
+            }
+            let q_layer = LinearLayer {
+                in_dim,
+                out_dim,
+                weight: LinearWeights::Q8 {
+                    data: q_data.clone(),
+                    scales: scales.clone(),
+                },
                 bias: bias.clone(),
             };
             for &n_batch in &[1usize, 3, 4, 7, 16] {
                 let x_batch = det_vec(n_batch * in_dim, (n_batch * 13 + in_dim) as u32);
                 let mut out_batch = vec![0.0f32; n_batch * out_dim];
                 layer.forward_batch_into(&x_batch, n_batch, &mut out_batch);
+                let mut q_out_batch = vec![0.0f32; n_batch * out_dim];
+                q_layer.forward_batch_into(&x_batch, n_batch, &mut q_out_batch);
 
                 for b in 0..n_batch {
                     let xb = &x_batch[b * in_dim..(b + 1) * in_dim];
                     let mut single = vec![0.0f32; out_dim];
                     layer.forward_into(xb, &mut single);
+                    let mut q_single = vec![0.0f32; out_dim];
+                    q_layer.forward_into(xb, &mut q_single);
                     for o in 0..out_dim {
                         let mut ref_val = bias[o];
+                        let mut q_ref = 0.0f32;
                         for k in 0..in_dim {
                             ref_val += weight[o * in_dim + k] * xb[k];
+                            q_ref += (q_data[o * in_dim + k] as f32) * xb[k];
                         }
+                        q_ref = bias[o] + q_ref * scales[o];
                         assert!(
                             (single[o] - ref_val).abs() < 1e-3,
                             "matvec mismatch ({out_dim}x{in_dim}) o={o}: got {} vs ref {}",
@@ -944,6 +1356,18 @@ mod tests {
                             "matmul_batch mismatch (n={n_batch}, {out_dim}x{in_dim}) b={b} o={o}: got {} vs ref {}",
                             out_batch[b * out_dim + o],
                             ref_val
+                        );
+                        assert!(
+                            (q_single[o] - q_ref).abs() < 1e-3,
+                            "q8 matvec mismatch ({out_dim}x{in_dim}) o={o}: got {} vs ref {}",
+                            q_single[o],
+                            q_ref
+                        );
+                        assert!(
+                            (q_out_batch[b * out_dim + o] - q_ref).abs() < 1e-3,
+                            "q8 matmul_batch mismatch (n={n_batch}, {out_dim}x{in_dim}) b={b} o={o}: got {} vs ref {}",
+                            q_out_batch[b * out_dim + o],
+                            q_ref
                         );
                     }
                 }

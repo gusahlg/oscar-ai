@@ -21,16 +21,21 @@ pub enum OpponentStyle {
     ExpertOpportunist,
     /// Expert archetype 5: nuclear saturation & air-defense specialist
     ExpertNukeControl,
+    /// Expert archetype 6: human-like opportunistic counter-puncher + Factory-boomer + active nuker!
+    /// Reacts in 3-5 ticks whenever a neighbor over-commits (<46% fill or heavy outgoing attack)
+    /// while maintaining strict home reserves, booming Factories, SAM umbrellas, and Atom/H-Bombs.
+    ExpertPunisher,
 }
 
 impl OpponentStyle {
-    pub fn expert_archetypes() -> [OpponentStyle; 5] {
+    pub fn expert_archetypes() -> [OpponentStyle; 6] {
         [
             OpponentStyle::ExpertBalanced,
             OpponentStyle::ExpertRushAggro,
             OpponentStyle::ExpertEcoBoomer,
             OpponentStyle::ExpertOpportunist,
             OpponentStyle::ExpertNukeControl,
+            OpponentStyle::ExpertPunisher,
         ]
     }
 
@@ -42,6 +47,7 @@ impl OpponentStyle {
                 | OpponentStyle::ExpertEcoBoomer
                 | OpponentStyle::ExpertOpportunist
                 | OpponentStyle::ExpertNukeControl
+                | OpponentStyle::ExpertPunisher
         )
     }
 }
@@ -127,6 +133,14 @@ impl ScriptedBot {
                 rng.gen_range(26..=34) as f64 / 100.0,
                 0.80,
                 1.15,
+            ),
+            OpponentStyle::ExpertPunisher => (
+                rng.gen_range(3..=5),
+                rng.gen_range(40..=48) as f64 / 100.0,
+                rng.gen_range(34..=42) as f64 / 100.0,
+                rng.gen_range(28..=36) as f64 / 100.0,
+                1.10,
+                1.25,
             ),
         };
         let offset = rng.gen_range(0..cadence.max(1));
@@ -872,6 +886,20 @@ impl ScriptedBot {
                 if target_under_attack > def_troops * 0.25 {
                     score += 3.2;
                 }
+                // Human-like Punisher: immediately pounce when a neighbor over-commits (<46% cap or heavy outgoing attacks)!
+                if self.style == OpponentStyle::ExpertPunisher && tp.player_type != PlayerType::Bot {
+                    let def_cap = sim.max_troops(tid).max(1.0);
+                    let def_fill = tp.troops / def_cap;
+                    let target_out: f64 = sim
+                        .attacks
+                        .iter()
+                        .filter(|a| a.active && a.attacker == tid && !a.retreating)
+                        .map(|a| a.troops)
+                        .sum();
+                    if (def_fill < 0.46 || target_out > def_troops * 0.45) && ratio > 1.15 && troop_ratio > 0.34 {
+                        score += 5.2;
+                    }
+                }
                 // Penalize targets fortified with Defense Posts on our border unless we outnumber heavily
                 let target_dps = sim
                     .structures
@@ -910,10 +938,16 @@ impl ScriptedBot {
         if let Some((score, tid, frac)) = best_target {
             let tp = &sim.players[tid as usize];
             let ratio = troops / tp.troops.max(100.0);
+            let punisher_pounce = self.style == OpponentStyle::ExpertPunisher
+                && score > 5.0
+                && ratio > 1.15
+                && troop_ratio > 0.34;
             let strong_opportunity = score > 2.8 && ratio > 1.35 && troop_ratio > 0.34;
             let ready_to_push = troop_ratio >= min_trigger && (ratio > 1.05 || tp.player_type == PlayerType::Bot || troop_ratio > 0.72);
-            if strong_opportunity || ready_to_push {
-                let send = (troops * frac).min((troops - max_t * self.reserve_ratio * 0.7).max(troops * 0.15)) as u64;
+            if punisher_pounce || strong_opportunity || ready_to_push {
+                // Punishers check other hostile bordering neighbors before committing heavily!
+                let eff_frac = if punisher_pounce { frac.max(0.36) } else { frac };
+                let send = (troops * eff_frac).min((troops - max_t * self.reserve_ratio * 0.7).max(troops * 0.15)) as u64;
                 if send >= 300 {
                     sim.apply_action(pid, GameAction::Attack { target: tid, troops: send });
                     return;
@@ -1143,10 +1177,13 @@ impl ScriptedBot {
         }
 
         let fac_cost = sim.unit_cost(pid, UnitType::Factory);
-        let desired_facs = if self.style == OpponentStyle::ExpertEcoBoomer {
-            (cities + 1).min(5)
+        let desired_facs = if matches!(
+            self.style,
+            OpponentStyle::ExpertEcoBoomer | OpponentStyle::ExpertPunisher
+        ) {
+            (cities + 2).min(8)
         } else {
-            cities.min(4)
+            (cities + 1).min(5)
         };
         if cities >= 1 && factories < desired_facs && gold >= fac_cost {
             if let Some(t) = find_best_factory_tile(sim, pid) {
@@ -1174,7 +1211,14 @@ impl ScriptedBot {
 
         // 5. Missile Silo + SAM umbrella (critical mid-to-late game)
         let silo_cost = sim.unit_cost(pid, UnitType::MissileSilo);
-        let target_silos = if self.style == OpponentStyle::ExpertNukeControl { 3 } else { 1 };
+        let target_silos = if matches!(
+            self.style,
+            OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertPunisher
+        ) {
+            3
+        } else {
+            2
+        };
         if cities >= 2 && silos < target_silos && gold >= silo_cost {
             if let Some(t) = find_best_interior_tile(sim, pid) {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::MissileSilo, tile: t }) {
@@ -1186,13 +1230,13 @@ impl ScriptedBot {
         let sam_cost = sim.unit_cost(pid, UnitType::SAMLauncher);
         let target_sams = if matches!(
             self.style,
-            OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertEcoBoomer
+            OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertEcoBoomer | OpponentStyle::ExpertPunisher
         ) {
-            (cities / 2).clamp(1, 4)
+            (cities / 2).clamp(2, 6)
         } else {
-            (cities / 3).clamp(1, 3)
+            (cities / 3).clamp(1, 4)
         };
-        if is_expert && cities >= 3 && sams < target_sams && gold >= sam_cost {
+        if is_expert && cities >= 2 && sams < target_sams && gold >= sam_cost {
             if let Some(t) = find_best_sam_tile(sim, pid) {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::SAMLauncher, tile: t }) {
                     return;
@@ -1232,7 +1276,14 @@ impl ScriptedBot {
         if !has_ready_silo {
             return;
         }
-        let cd = if self.style == OpponentStyle::ExpertNukeControl { 45 } else { 85 };
+        let cd = if matches!(
+            self.style,
+            OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertPunisher
+        ) {
+            40
+        } else {
+            75
+        };
         if sim.tick < self.last_nuke_tick + cd {
             return;
         }
@@ -1266,7 +1317,16 @@ impl ScriptedBot {
 
         // 3. Tactical Atom Bomb against enemy defense post / silo / city cluster
         let atom_cost = sim.unit_cost(pid, UnitType::AtomBomb);
-        let atom_reserve = if is_expert { atom_cost * 2 } else { atom_cost };
+        let atom_reserve = if matches!(
+            self.style,
+            OpponentStyle::ExpertNukeControl | OpponentStyle::ExpertPunisher
+        ) {
+            atom_cost
+        } else if is_expert {
+            atom_cost * 2
+        } else {
+            atom_cost
+        };
         if gold >= atom_reserve {
             if let Some(tile) = find_best_nuke_target(sim, pid, None, true) {
                 if sim.apply_action(pid, GameAction::BuildUnit { unit_type: UnitType::AtomBomb, tile }) {
